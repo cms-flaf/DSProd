@@ -12,18 +12,55 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional
 
+#: the cards a MadGraph5_aMCatNLO model keeps in its `cards_template` directory
+MADGRAPH_CARDS = (
+    "proc_card.dat",
+    "run_card.dat",
+    "customizecards.dat",
+    "extramodels.dat",
+)
+
+#: generators `MakeGridpack` can build a gridpack with (the `genproductions_scripts/bin` names)
+GENERATORS = ("MadGraph5_aMCatNLO", "Powheg")
+
 
 @dataclass
 class GridpackSpec:
     """How to *generate* the gridpack when it is not already available in the store.
 
-    `MakeGridpack` runs `genproductions_scripts/bin/<generator>/gridpack_generation.sh`
-    against the cards rendered by the process (see `render_gridpack_cards`); `cards_template`
-    records where those cards live.
+    `MakeGridpack` builds it with `genproductions_scripts/bin/<generator>` from the cards the
+    process renders (`render_gridpack_cards`); `cards_template` records where those cards live and
+    `card_files` which files it must hold.
+
+    * `MadGraph5_aMCatNLO` runs `gridpack_generation.sh`, which picks its own release;
+    * `Powheg` runs `run_pwg_condor.py -p f` (compile, grids and tarball in one job) inside a
+      `scram project` of `cmssw` / `scram_arch` -- the release `runcmsgrid.sh` then sets up at LHE
+      time too -- in the cvmfs container of that architecture's OS, for the POWHEG-BOX `process`
+      from the source tarball `powheg_source` (`POWHEG_SOURCE` of `run_pwg_condor.py`).
     """
 
     generator: str = "MadGraph5_aMCatNLO"
     cards_template: str = ""
+    card_files: tuple = MADGRAPH_CARDS
+    process: str = ""
+    powheg_source: str = ""
+    scram_arch: str = ""
+    cmssw: str = ""
+
+    def __post_init__(self):
+        if self.generator not in GENERATORS:
+            raise ValueError(
+                f"generator {self.generator!r} is not one MakeGridpack can build with: "
+                f"{GENERATORS}"
+            )
+        if self.generator == "Powheg":
+            missing = [
+                key
+                for key in ("process", "powheg_source", "scram_arch", "cmssw")
+                if not getattr(self, key)
+            ]
+            if missing:
+                raise ValueError(f"a Powheg GridpackSpec needs {missing}")
 
 
 @dataclass
@@ -78,13 +115,15 @@ class ProcessCustomization(ABC):
         """Expand the process configuration (e.g. a mass scan) into concrete points."""
 
     @abstractmethod
-    def gridpack(self, point: Point, era: str) -> GridpackSpec:
+    def gridpack(self, point: Point, era: str = None) -> GridpackSpec:
         """Return how to *generate* this point's gridpack (used only when it is not already
-        available in the DSProdGridpacks store)."""
+        available in the DSProdGridpacks store). `MakeGridpack` calls it without an era.
+        """
 
     @abstractmethod
-    def gen_fragment(self, point: Point, era: str) -> str:
-        """Render the CMSSW gen fragment for this point/era and return its path."""
+    def gen_fragment(self, point: Point, era: str = None) -> str:
+        """Return the path of the CMSSW gen fragment for this point/era. It is linked into the
+        release by its file name, so the name must be unique across all models."""
 
     # ---- optional overrides -------------------------------------------------
     def point_name(self, point: Point) -> str:
@@ -102,10 +141,12 @@ class ProcessCustomization(ABC):
         return os.path.join(self.name, self.gridpack_name(point), "gridpack.tar.xz")
 
     def render_gridpack_cards(self, point: Point, out_dir: str) -> str:
-        """Render the genproductions input cards for `point` into out_dir (generate mode).
+        """Render the genproductions input cards for `point` into out_dir (generate mode), and
+        return NAME. Default: unsupported.
 
-        Writes `<NAME>_proc_card.dat` / `_run_card.dat` / `_customizecards.dat` /
-        `_extramodels.dat` and returns NAME (== the proc_card `output` name). Default: unsupported.
+        * MadGraph5_aMCatNLO: `<NAME>_proc_card.dat` / `_run_card.dat` / `_customizecards.dat` /
+          `_extramodels.dat`, NAME being the proc_card `output` name;
+        * Powheg: `<NAME>.input`, the POWHEG-BOX input card; NAME also names the build folder.
         """
         raise NotImplementedError(f"{self.name} does not support gridpack generation")
 
