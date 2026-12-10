@@ -208,17 +208,28 @@ same LHE events.
   when a fragment sets `generateConcurrently` (seeds `s`, `s+1`, …, one per thread), so a job may
   run at most 8 threads. Each era (`LHE_SEED_ERAS`, append only) and each `seed_variant()` of the
   process (see [Processes](../configuration/processes.md#optional-overrides)) owns a separate
-  range, all above the job indices the earlier scheme used as seeds, and below the 9×10⁸ that
-  POWHEG and MadGraph accept. `test/test_lhe_seeds.py` checks, over every job of every shipped
-  setup, that no two jobs reading one gridpack share a seed.
+  range. All of it lies between 9×10⁶ and 9×10⁸: below 9×10⁶ genproductions' MadGraph LO script
+  multiplies the seed by 10 (`runcmsgrid_LO.sh`), which would land it in another era's range, and
+  9×10⁸ is the largest seed CMS hands any generator (`RandomNumberServiceHelper`). The job-index
+  seeds of earlier samples are far below that range. `test/test_lhe_seeds.py` checks, over every
+  job of every shipped setup, that no two jobs reading one gridpack share a seed — as CMSSW
+  passes it and as MadGraph runs it. A seed that cannot be placed (an era without a block, a
+  final state without a variant, more than 8 threads) is refused when the branch map is built,
+  not in the jobs.
 - **Every other engine** — Pythia, vertex smearing, Geant4, pileup mixing — is given fresh random
   seeds in every step of every job by CMSSW's `RandomNumberServiceHelper.populate()`, as central
   production does. cmsDriver leaves the fixed `IOMC_cff` defaults otherwise, and CRAB's own
   seeding never reaches DSProd's configs, so every job used to place its events at the same
-  vertices.
+  vertices. These seeds are drawn when cmsRun reads the config and are not recorded.
 
-Samples produced before this layout existed keep what they were made with: across eras, the
-same job index carries the same LHE events.
+The seeds depend on the era, the variant and the job index only, so **one point is produced once
+per era**: a second, separate production of the same point and era — another setup, or another
+area — would repeat the first one's LHE events. Topping a production up is not such a case: more
+events give more job indices, and the new jobs take the seeds that follow.
+
+Samples produced before this layout existed keep what they were made with: the same job index
+carries the same LHE events in every era, and in every final state that shares the gridpack
+(X_HH's `2B2JLNu`, `2B2L2Nu` and `2B2Tau`), and every job reuses the same set of vertices.
 
 `RunProd` requires the VOMS proxy, `InstallCMSSW` (for its era), and `MakeGridpack` (for its
 point). Its steps run `cmsDriver` with `--nThreads <n_cpus>` (4 by default, and a setup's

@@ -105,7 +105,7 @@ class ProcessCustomization(ABC):
         """Small non-negative integer that tells apart the points sharing one gridpack.
 
         The LHE seed of a job is derived from its era, this number and its job index
-        (`tasks.lhe_seed`), and a gridpack run with the same seed gives the same events. So
+        (`run_step.lhe_seed`), and a gridpack run with the same seed gives the same events. So
         points that share a gridpack -- in any setup -- must return different values here, and
         each value must stay fixed once produced: changing it re-seeds the remaining jobs onto
         another point's events. Default 0, right for a model whose gridpack serves one point.

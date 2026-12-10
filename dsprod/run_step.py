@@ -41,10 +41,15 @@ LHE_SEED_ERAS = ("Run3_2022", "Run3_2022EE", "Run3_2023", "Run3_2023BPix", "Run3
 LHE_SEED_STRIDE = 8
 LHE_SEED_MAX_JOBS = 100_000
 LHE_SEED_VARIANTS = 16
-#: above every seed the job-index scheme gave out before (at most a few thousand), so a job of
-#: a production that started under that scheme never repeats the events of one that ran under it
-LHE_SEED_BASE = 1_000_000
-#: POWHEG's RM48 and MadGraph's RANMAR both refuse seeds above about 9e8
+#: Two reasons for the offset. Above it the MadGraph LO script uses the seed as given:
+#: genproductions' runcmsgrid_LO.sh multiplies a seed by 10 unless that exceeds 89999990
+#: (`run_random_start=$(($rnum*10))`, bin/MadGraph5_aMCatNLO/runcmsgrid_LO.sh:83-88), which would
+#: put small seeds onto the blocks of other eras. And it is far above every seed the job-index
+#: scheme gave out (at most a few thousand), so a job never repeats the events of one that ran
+#: under that scheme.
+LHE_SEED_BASE = 9_000_000
+#: the largest seed CMS hands a generator: RandomNumberServiceHelper.populate() draws up to this
+#: (`_MAXINT`, IOMC/RandomEngine/python/RandomServiceHelper.py), so every generator accepts it
 LHE_SEED_MAX = 900_000_000
 
 #: Every other engine (Pythia, vertex smearing, Geant4, pileup mixing) is given fresh random

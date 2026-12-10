@@ -23,6 +23,7 @@ import re
 import sys
 import types
 import unittest
+from unittest import mock
 
 dsprod_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if dsprod_repo not in sys.path:
@@ -45,39 +46,64 @@ SETUPS = sorted(glob.glob(os.path.join(dsprod_repo, "models", "*", "setups", "*.
 
 
 def shipped_jobs():
-    """(gridpack, era, point name, variant, job index) of every job every shipped setup defines.
+    """(gridpack, generator, era, point name, variant, job index) of every job every shipped
+    setup defines.
 
     luigi caches task instances by their parameters and skips `__init__` on a hit, which would
-    leave the setup cache empty here and in every later module that loads the same setup.
+    leave the setup cache empty here and in every later module that loads the same setup -- so
+    both caches are emptied on the way out, also when a setup fails to load.
     """
     jobs = []
-    for path in SETUPS:
+    try:
+        for path in SETUPS:
+            clear_setup_cache()
+            luigi.task_register.Register.clear_instance_cache()
+            CollectGridpacks(setup=path)
+            process = Task.process
+            for point in Task.all_points:
+                gridpack = process.gridpack_rel_path(point)
+                generator = process.gridpack(point).generator
+                variant = process.seed_variant(point)
+                for era in Task.prod_setup["eras"]:
+                    for job in range(1, point.n_jobs(era) + 1):
+                        jobs.append(
+                            (gridpack, generator, era, point.name, variant, job)
+                        )
+    finally:
         clear_setup_cache()
         luigi.task_register.Register.clear_instance_cache()
-        CollectGridpacks(setup=path)
-        process = Task.process
-        for point in Task.all_points:
-            gridpack = process.gridpack_rel_path(point)
-            variant = process.seed_variant(point)
-            for era in Task.prod_setup["eras"]:
-                for job in range(1, point.n_jobs(era) + 1):
-                    jobs.append((gridpack, era, point.name, variant, job))
-    clear_setup_cache()
-    luigi.task_register.Register.clear_instance_cache()
     return jobs
 
 
-def repeated_seeds(jobs, first_seed, stride):
-    """Seeds that two jobs of the same gridpack would both run: {gridpack: [(seed, jobs), ...]}."""
+#: genproductions' runcmsgrid_LO.sh (bin/MadGraph5_aMCatNLO, lines 83-88) multiplies the seed by
+#: 10 unless that exceeds this, and then runs iteration c with seed+c
+MADGRAPH_LO_X10_LIMIT = 89999990
+MADGRAPH_LO_SCRIPT_LINES = (
+    "run_random_start=$(($rnum*10))",
+    'if [  $run_random_start -gt "89999990" ]; then',
+)
+
+
+def madgraph_lo_seed(seed):
+    """The first seed MadGraph LO really runs with, given the one CMSSW passes."""
+    return seed * 10 if seed * 10 <= MADGRAPH_LO_X10_LIMIT else seed
+
+
+def repeated_seeds(jobs, first_seed, stride, effective=lambda generator, seed: seed):
+    """Seeds that two jobs of the same gridpack would both run: {gridpack: [(seed, jobs), ...]}.
+
+    Each job owns `stride` consecutive seeds from its first; `effective` maps the seed CMSSW
+    passes onto the one the generator script runs with. Seeds are compared as the first seed of
+    each `stride` window, which is exact when every window starts on the same grid.
+    """
     owners = collections.defaultdict(lambda: collections.defaultdict(list))
-    for gridpack, era, name, variant, job in jobs:
-        first = first_seed(era, variant, job)
-        for seed in range(first, first + stride):
-            owners[gridpack][seed].append((era, name, job))
+    for gridpack, generator, era, name, variant, job in jobs:
+        first = effective(generator, first_seed(era, variant, job))
+        owners[gridpack][first // stride].append((era, name, job, first))
     return {
-        gridpack: [(seed, who) for seed, who in seeds.items() if len(who) > 1]
-        for gridpack, seeds in owners.items()
-        if any(len(who) > 1 for who in seeds.values())
+        gridpack: [who for who in windows.values() if len(who) > 1][:3]
+        for gridpack, windows in owners.items()
+        if any(len(who) > 1 for who in windows.values())
     }
 
 
@@ -103,9 +129,47 @@ class TestLheSeedsAcrossShippedSetups(unittest.TestCase):
 
     def test_no_two_jobs_of_one_gridpack_share_a_seed(self):
         stride = run_step.LHE_SEED_STRIDE
+        for first in {run_step.lhe_seed(e, v, j) for _, _, e, _, v, j in self.jobs}:
+            self.assertEqual((first - run_step.LHE_SEED_BASE) % stride, 0)
         repeats = repeated_seeds(self.jobs, run_step.lhe_seed, stride)
-        sample = {g: r[:3] for g, r in list(repeats.items())[:3]}
-        self.assertFalse(repeats, f"LHE seeds shared within a gridpack, e.g. {sample}")
+        self.assertFalse(repeats, f"LHE seeds shared within a gridpack, e.g. {repeats}")
+
+    def test_no_two_jobs_share_a_seed_as_madgraph_runs_it(self):
+        """The same, after runcmsgrid_LO.sh's x10 -- a layout that started at 1e6 collided
+        there (the x10 seeds of one block are the raw seeds of another)."""
+
+        def effective(generator, seed):
+            return madgraph_lo_seed(seed) if generator == "MadGraph5_aMCatNLO" else seed
+
+        stride = run_step.LHE_SEED_STRIDE
+        repeats = repeated_seeds(self.jobs, run_step.lhe_seed, stride, effective)
+        self.assertFalse(repeats, f"MadGraph LO seeds shared, e.g. {repeats}")
+        # and the layout leaves the transform out altogether
+        self.assertGreater(run_step.LHE_SEED_BASE * 10, MADGRAPH_LO_X10_LIMIT)
+        # negative control: with the 1e6 base first tried, job 7501 of the third 2022 final state
+        # ran (x10) the seed of job 1 of the first 2023 one -- same gridpack, same events
+        pair = [
+            ("gp", "MadGraph5_aMCatNLO", "Run3_2022", "2B2Tau", 2, 7501),
+            ("gp", "MadGraph5_aMCatNLO", "Run3_2023", "2B2JLNu", 0, 1),
+        ]
+        self.assertFalse(repeated_seeds(pair, run_step.lhe_seed, stride, effective))
+        with mock.patch.object(run_step, "LHE_SEED_BASE", 1_000_000):
+            self.assertTrue(repeated_seeds(pair, run_step.lhe_seed, stride, effective))
+
+    def test_the_madgraph_script_still_does_what_is_modelled(self):
+        script = os.path.join(
+            dsprod_repo,
+            "genproductions_scripts",
+            "bin",
+            "MadGraph5_aMCatNLO",
+            "runcmsgrid_LO.sh",
+        )
+        if not os.path.exists(script):
+            self.skipTest("genproductions_scripts is not checked out (CI)")
+        with open(script) as f:
+            text = f.read()
+        for line in MADGRAPH_LO_SCRIPT_LINES:
+            self.assertIn(line, text)
 
     def test_seeds_stay_clear_of_the_old_scheme_and_the_generator_limit(self):
         """No new seed equals a job index the old scheme handed out, none exceeds 9e8."""
@@ -113,7 +177,7 @@ class TestLheSeedsAcrossShippedSetups(unittest.TestCase):
         self.assertLess(largest_job, run_step.LHE_SEED_BASE)
         seeds = [
             run_step.lhe_seed(era, variant, job)
-            for _, era, _, variant, job in self.jobs
+            for _, _, era, _, variant, job in self.jobs
         ]
         self.assertGreaterEqual(min(seeds), run_step.LHE_SEED_BASE)
         self.assertLessEqual(
@@ -121,7 +185,7 @@ class TestLheSeedsAcrossShippedSetups(unittest.TestCase):
         )
 
     def test_every_shipped_era_has_a_seed_block(self):
-        eras = {era for _, era, *_ in self.jobs}
+        eras = {era for _, _, era, *_ in self.jobs}
         self.assertLessEqual(eras, set(run_step.LHE_SEED_ERAS))
 
 
@@ -148,10 +212,10 @@ class TestLheSeedLayout(unittest.TestCase):
 
     def test_the_layout_is_pinned(self):
         """Produced samples depend on these values: a change re-seeds the remaining jobs."""
-        self.assertEqual(run_step.lhe_seed("Run3_2022", 0, 1), 1_000_000)
-        self.assertEqual(run_step.lhe_seed("Run3_2022", 0, 2), 1_000_008)
-        self.assertEqual(run_step.lhe_seed("Run3_2022", 1, 1), 1_800_000)
-        self.assertEqual(run_step.lhe_seed("Run3_2022EE", 0, 1), 13_800_000)
+        self.assertEqual(run_step.lhe_seed("Run3_2022", 0, 1), 9_000_000)
+        self.assertEqual(run_step.lhe_seed("Run3_2022", 0, 2), 9_000_008)
+        self.assertEqual(run_step.lhe_seed("Run3_2022", 1, 1), 9_800_000)
+        self.assertEqual(run_step.lhe_seed("Run3_2022EE", 0, 1), 21_800_000)
         self.assertEqual(
             run_step.LHE_SEED_ERAS[:5],
             ("Run3_2022", "Run3_2022EE", "Run3_2023", "Run3_2023BPix", "Run3_2024"),
@@ -228,6 +292,39 @@ def fake_cmssw():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = module
+
+
+class TestSeedsCheckedAtSubmission(unittest.TestCase):
+    """A seed that cannot be placed fails the branch map, not every job on the grid."""
+
+    def runprod(self, n_cpus=4, eras=("Run3_2022",), variant=0, n_jobs=3):
+        point = mock.Mock()
+        point.n_jobs.return_value = n_jobs
+        fake = mock.Mock(n_cpus=n_cpus, prod_eras=list(eras), prod_points=[point])
+        fake.process.seed_variant.return_value = variant
+        return fake
+
+    def test_a_placeable_production_passes(self):
+        from dsprod.tasks import RunProd
+
+        with mock.patch("dsprod.tasks.runprod_branches", return_value=[("e", 0, 1)]):
+            self.assertEqual(
+                RunProd.create_branch_map(self.runprod()), {0: ("e", 0, 1)}
+            )
+
+    def test_what_is_refused(self):
+        from dsprod.tasks import RunProd
+
+        cases = {
+            "threads": self.runprod(n_cpus=run_step.LHE_SEED_STRIDE + 1),
+            "seed block": self.runprod(eras=("Run3_2099",)),
+            "variant": self.runprod(variant=run_step.LHE_SEED_VARIANTS),
+            "job index": self.runprod(n_jobs=run_step.LHE_SEED_MAX_JOBS + 1),
+        }
+        for why, fake in cases.items():
+            with self.subTest(case=why):
+                with self.assertRaisesRegex(ValueError, why):
+                    RunProd.create_branch_map(fake)
 
 
 STEP_PARAMS = {
