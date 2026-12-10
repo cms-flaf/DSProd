@@ -122,7 +122,7 @@ class ProcessCustomization(ABC):
 
     @abstractmethod
     def gen_fragment(self, point: Point, era: str = None) -> str:
-        """Return the path of the CMSSW gen fragment for this point/era. It is linked into the
+        """Return the path of the CMSSW gen fragment for this point/era. DSProd links it into the
         release by its file name, so the name must be unique across all models."""
 
     # ---- optional overrides -------------------------------------------------

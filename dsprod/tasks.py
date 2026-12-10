@@ -961,7 +961,8 @@ class MakeGridpack(GridpackTask, HTCondorWorkflow, CrabWorkflow, law.LocalWorkfl
             name = self.process.render_gridpack_cards(
                 point, os.path.join(work_dir, "cards")
             )
-            build = os.path.join(work_dir, "powheg")
+            # one directory per gridpack: a batch job may run several branches in one job home
+            build = os.path.join(work_dir, f"powheg_{name}")
             gen_bin = os.path.join(
                 self.ana_path(), "genproductions_scripts", "bin", "Powheg"
             )
@@ -1089,9 +1090,16 @@ def check_powheg_gridpack(tarball, spec, card, build_log):
         raise RuntimeError(f"POWHEG gridpack not produced: {tarball}")
     if os.path.exists(build_log):
         with open(build_log, errors="replace") as f:
-            log = f.read()
-        if re.search(r"Hunk #\d+ FAILED|hunks? FAILED|can't find file to patch", log):
-            problems.append(f"a patch did not apply (see {build_log})")
+            failed = [
+                line.strip()
+                for line in f
+                if re.search(
+                    r"Hunk #\d+ FAILED|hunks? FAILED|can't find file to patch", line
+                )
+            ]
+        if failed:
+            # quoted here: the build log goes with the job directory
+            problems.append(f"a patch did not apply: {failed[:5]}")
     else:
         problems.append(f"build log {build_log} is missing")
     with tarfile.open(tarball, "r:*") as tar:
@@ -1118,10 +1126,17 @@ def check_powheg_gridpack(tarball, spec, card, build_log):
             ):
                 if expected not in script:
                     problems.append(f"runcmsgrid.sh lacks {expected!r}")
-        if "pwg-stat.dat" in members and not re.search(
-            r"total \(btilde\+remnants\)", read("pwg-stat.dat")
-        ):
-            problems.append("pwg-stat.dat holds no total cross section")
+        if "pwg-stat.dat" in members:
+            xsec = re.search(
+                r"total \(btilde\+remnants\) cross section in pb\s+(\S+)",
+                read("pwg-stat.dat"),
+            )
+            try:
+                positive = xsec is not None and float(xsec.group(1)) > 0
+            except ValueError:
+                positive = False
+            if not positive:
+                problems.append("pwg-stat.dat holds no positive total cross section")
         if "powheg.input" in members:
             packed = _powheg_active_lines(read("powheg.input"))
             with open(card) as f:
@@ -1138,6 +1153,9 @@ def check_powheg_gridpack(tarball, spec, card, build_log):
                     problems.append(
                         f"powheg.input has {packed.get(key)!r} where the card has {line!r}"
                     )
+            extra = sorted(set(packed) - set(wanted) - set(POWHEG_REWRITTEN_KEYS))
+            if extra:
+                problems.append(f"powheg.input sets {extra}, which the card does not")
     if problems:
         raise RuntimeError(f"POWHEG gridpack {tarball} refused: " + "; ".join(problems))
 

@@ -103,8 +103,9 @@ Only `plugin.py`, `cards/`, a gen fragment, and the READMEs are required; `filte
 and `models/` appear only when a model needs them. The plugin resolves its energy-specific inputs
 via `com_energy(era)` and fills in the per-point values (mass, …) when it renders the cards.
 
-A fragment is linked into the CMSSW release **by its file name**, and the releases are shared by
-every model, so fragment file names must be unique across models. When a fragment depends on more
+DSProd links a fragment into the CMSSW release **by its file name** (`run_step._link_fragment`),
+reusing an existing link of that name without a word, and the releases are shared by every model,
+so fragment file names must be unique across models. When a fragment depends on more
 than the final state — the `H` fragments set the Higgs mass (`25:m0`) and differ between gluon
 fusion and VBF — the file name carries that too (`GluGluH_2Mu_M-115.py`).
 

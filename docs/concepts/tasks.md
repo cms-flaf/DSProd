@@ -74,8 +74,8 @@ the only one of the two that is worth a batch backend (`--workflow htcondor|crab
 
 !!! warning "A POWHEG build is accepted only after its tarball has been opened"
     `run_pwg_condor.py` exits 0 whatever happened — it ignores the status of the script it
-    writes, which checks neither the compilation, nor `pwhg_main`, nor the patches — and a failed
-    build still leaves a tarball. `check_powheg_gridpack` therefore reads the tarball before it is
+    writes, which stops on a failed compilation but checks neither the run of `pwhg_main` nor the
+    patches — and a failed build still leaves a tarball. `check_powheg_gridpack` therefore reads the tarball before it is
     staged: the files a working gridpack holds (`pwhg_main`, the `pwg*grid`/`pwgubound` grids,
     `pwg-stat.dat` with a total cross section, `pwg-rwl.dat`, `runcmsgrid.sh`, `VERSION`), the
     POWHEG-BOX version, the process and release baked into `runcmsgrid.sh`, every parameter of the

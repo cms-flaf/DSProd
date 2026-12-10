@@ -188,7 +188,7 @@ class TestHModelCards(unittest.TestCase):
             self.process.validate(bad)
 
     def test_fragment_names_are_unique_across_models(self):
-        """CMSSW links fragments by file name into a release shared by every model."""
+        """DSProd links fragments by file name into a release shared by every model."""
         names = []
         for root, _, files in os.walk(os.path.join(dsprod_repo, "models")):
             if os.path.basename(root) == "fragments":
@@ -245,7 +245,7 @@ class TestCheckAgainstCentralGridpacks(unittest.TestCase):
         bad_log = os.path.join(self.tmp, "bad.log")
         with open(bad_log, "w") as f:
             f.write("Hunk #1 FAILED at 12.\n1 out of 2 hunks FAILED\n")
-        self.assertRefused(central, spec, card, bad_log, "patch")
+        self.assertRefused(central, spec, card, bad_log, "Hunk #1 FAILED at 12")
         self.assertRefused(central, spec, card, bad_log + "x", "build log")
         # no tarball at all
         self.assertRefused(central + "x", spec, card, self.log, "not produced")
@@ -267,6 +267,14 @@ class TestCheckAgainstCentralGridpacks(unittest.TestCase):
             ),
             "total cross section": lambda n, d: (
                 b"nothing\n" if n and n.endswith("pwg-stat.dat") else d
+            ),
+            "positive total cross section": lambda n, d: (
+                b"  total (btilde+remnants) cross section in pb   NaN +- 0\n"
+                if n and n.endswith("pwg-stat.dat")
+                else d
+            ),
+            "which the card does not": lambda n, d: (
+                d + b"\nbornonly 1\n" if n and n.endswith("powheg.input") else d
             ),
         }
         for why, edit in cases.items():
