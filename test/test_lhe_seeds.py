@@ -16,9 +16,12 @@ gridpack the jobs read, and is first shown to catch the old scheme.
 """
 
 import collections
+import contextlib
 import glob
 import os
+import re
 import sys
+import types
 import unittest
 
 dsprod_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -155,6 +158,78 @@ class TestLheSeedLayout(unittest.TestCase):
         )
 
 
+def customise_lines(cmd):
+    """The `--customise_commands` lines of a cmsDriver command, as cmsDriver splits them."""
+    marker = "--customise_commands '"
+    body = cmd[cmd.index(marker) + len(marker) :]
+    body = body[: body.rindex("'")]
+    return [line.lstrip() for line in body.split("\\n")]
+
+
+def cmsdriver_rewrite(line):
+    """`process.x` -> `self.process.x`, as ConfigBuilder.executeAndRemember does."""
+    return re.sub(
+        r"([^a-zA-Z_0-9]|^)(process)([^a-zA-Z_0-9])", r"\1self.process\3", line
+    )
+
+
+class _FakeCms:
+    """Accepts the `cms.*` constructors the customise lines call (cms.untracked.string(...))."""
+
+    def __getattr__(self, name):
+        return self
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+
+FakeCms = _FakeCms()
+
+
+class _Anything:
+    """An attribute bag that creates nested attributes on demand (process.x.y.z = ...)."""
+
+    def __getattr__(self, name):
+        value = _Anything()
+        setattr(self, name, value)
+        return value
+
+
+@contextlib.contextmanager
+def fake_cmssw():
+    """A stand-in `IOMC.RandomEngine.RandomServiceHelper` and a process to customise."""
+    populated = []
+
+    class RandomNumberServiceHelper:
+        def __init__(self, service):
+            self.service = service
+
+        def populate(self, *exclude):
+            populated.append(exclude)
+
+    modules = {
+        "IOMC": types.ModuleType("IOMC"),
+        "IOMC.RandomEngine": types.ModuleType("IOMC.RandomEngine"),
+        "IOMC.RandomEngine.RandomServiceHelper": types.ModuleType(
+            "IOMC.RandomEngine.RandomServiceHelper"
+        ),
+    }
+    modules["IOMC.RandomEngine.RandomServiceHelper"].RandomNumberServiceHelper = (
+        RandomNumberServiceHelper
+    )
+    saved = {name: sys.modules.get(name) for name in modules}
+    sys.modules.update(modules)
+    fake_self = types.SimpleNamespace(process=_Anything())
+    try:
+        yield fake_self, populated
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
 STEP_PARAMS = {
     "eventcontent": "RAWSIM,LHE",
     "datatier": "GEN-SIM,LHE",
@@ -190,21 +265,48 @@ class TestCmsDriverSeeding(unittest.TestCase):
     def test_every_step_randomizes_the_other_engines(self):
         for step in ("LHEGS", "DIGIPremixHLT", "RECO", "MINIAOD", "NANO"):
             with self.subTest(step=step):
-                cmd = self.build(step)
-                for line in run_step.RANDOMIZE_SEEDS:
-                    self.assertIn(line, cmd)
+                self.assertIn(run_step.RANDOMIZE_SEEDS, self.build(step))
         # before the LHE seed is set, and with the LHE producer excluded from it
         cmd = self.build()
         self.assertLess(
-            cmd.index(run_step.RANDOMIZE_SEEDS[-1]),
+            cmd.index(run_step.RANDOMIZE_SEEDS),
             cmd.index("externalLHEProducer.initialSeed"),
         )
         self.assertIn('.populate("externalLHEProducer")', cmd)
 
     def test_the_command_line_quoting_survives(self):
-        """`--customise_commands` is single-quoted: the added lines must not close it."""
-        for line in run_step.RANDOMIZE_SEEDS:
-            self.assertNotIn("'", line)
+        """`--customise_commands` is single-quoted: the added line must not close it."""
+        self.assertNotIn("'", run_step.RANDOMIZE_SEEDS)
+
+    def test_every_customise_line_runs_on_its_own_as_cmsdriver_runs_it(self):
+        """cmsDriver execs each `--customise_commands` line separately (ConfigBuilder
+        `addCustomiseCmdLine` -> `executeAndRemember`, with `process` rewritten to
+        `self.process`), then writes them into the config that cmsRun reads as one module. Both
+        are replayed here against stand-ins; the import-then-call form split over two lines
+        failed the first way with `NameError` in every job."""
+        for step in ("LHEGS", "RECO"):
+            with self.subTest(step=step):
+                lines = customise_lines(self.build(step))
+                with fake_cmssw() as (fake_self, populated):
+                    for line in lines:
+                        # a fresh namespace per line, as ConfigBuilder's exec() gives
+                        exec(
+                            cmsdriver_rewrite(line), {"cms": FakeCms, "self": fake_self}
+                        )
+                    self.assertEqual(populated, [("externalLHEProducer",)])
+                with fake_cmssw() as (fake_self, populated):
+                    module = {"cms": FakeCms, "process": fake_self.process}
+                    exec("\n".join(lines), module)
+                    self.assertEqual(populated, [("externalLHEProducer",)])
+        # the stand-in is strict enough to see the defect it guards against
+        split = (
+            "from IOMC.RandomEngine.RandomServiceHelper import RandomNumberServiceHelper",
+            "RandomNumberServiceHelper(process.RandomNumberGeneratorService).populate()",
+        )
+        with fake_cmssw() as (fake_self, _):
+            with self.assertRaises(NameError):
+                for line in split:
+                    exec(cmsdriver_rewrite(line), {"cms": FakeCms, "self": fake_self})
 
     def test_lhegs_without_lhe_seed_is_refused(self):
         with self.assertRaisesRegex(ValueError, "needs an LHE seed"):

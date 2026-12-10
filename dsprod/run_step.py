@@ -50,11 +50,13 @@ LHE_SEED_MAX = 900_000_000
 #: Every other engine (Pythia, vertex smearing, Geant4, pileup mixing) is given fresh random
 #: seeds in every step of every job, as central production does: cmsDriver leaves the fixed
 #: defaults of `IOMC_cff`, and CRAB's seeding never reaches these configs (its PSet is a dummy),
-#: so every job used to place its events at the same ~1000 vertices.
+#: so every job used to place its events at the same ~1000 vertices. ONE line: cmsDriver's
+#: `ConfigBuilder.addCustomiseCmdLine` runs every `--customise_commands` line in its own `exec()`,
+#: so a name imported on one line is undefined on the next.
 RANDOMIZE_SEEDS = (
-    "from IOMC.RandomEngine.RandomServiceHelper import RandomNumberServiceHelper",
+    "from IOMC.RandomEngine.RandomServiceHelper import RandomNumberServiceHelper; "
     "RandomNumberServiceHelper(process.RandomNumberGeneratorService)"
-    '.populate("externalLHEProducer")',
+    '.populate("externalLHEProducer")'
 )
 
 
@@ -155,7 +157,7 @@ def build_cmsdriver(
     out = fileout or f"{step}.root"
     threads = int(step_params.get("nThreads", n_threads))
     customise_commands = ["process.MessageLogger.cerr.FwkReport.reportEvery = 100"]
-    customise_commands += list(RANDOMIZE_SEEDS)
+    customise_commands.append(RANDOMIZE_SEEDS)
 
     cmd = "cmsDriver.py"
     if step == "LHEGS":
