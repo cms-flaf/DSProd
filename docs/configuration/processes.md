@@ -8,8 +8,9 @@ The interface — the `ProcessCustomization` abstract base class — lives in DS
 (`dsprod/processes/base.py`). The **models** (plugins + cards + fragments) live in a separate
 submodule, [DSProdModels](https://github.com/cms-flaf/DSProdModels), mounted at `models/`.
 That tree is **content, not a Python package** — it has no `__init__.py` anywhere; DSProd loads each
-`plugin.py` straight from its path. The reference model is `models/X_HH/` — resonant X→HH, with
-the bbWW and bbττ final states supplied as gen fragments, one setup each.
+`plugin.py` straight from its path. Two models ship: `models/X_HH/` — resonant X→HH with
+MadGraph5_aMCatNLO, the bbWW and bbττ final states supplied as gen fragments, one setup each — and
+`models/H/` — single Higgs boson with POWHEG, gluon fusion and VBF, decayed to μμ by the fragment.
 
 ## The interface
 
@@ -28,10 +29,10 @@ class MyProcess(ProcessCustomization):
     def enumerate_points(self, process_cfg: dict) -> list[Point]:
         """Expand the setup's `points:` (e.g. a mass scan) into concrete Point objects."""
 
-    def gridpack(self, point: Point, era: str) -> GridpackSpec:
+    def gridpack(self, point: Point, era: str = None) -> GridpackSpec:
         """Return how to *generate* the gridpack (used only when it is not already stored)."""
 
-    def gen_fragment(self, point: Point, era: str) -> str:
+    def gen_fragment(self, point: Point, era: str = None) -> str:
         """Render the CMSSW gen fragment for this point/era and return its path."""
 ```
 
@@ -51,10 +52,18 @@ the store has it, and `MakeGridpack` generates it otherwise. So the plugin provi
   level names the **hard process the gridpack contains** — which is what the model is named after
   too: if the decays are applied by the gen fragment, one gridpack serves every final state, so
   `X_HH` stores under `X_HH/` and shares the tarball across all of them;
-- **how to generate it** — `gridpack()` returns a
-  `GridpackSpec(generator="MadGraph5_aMCatNLO", cards_template=...)`, and
-  `render_gridpack_cards(point, out_dir)` writes the `genproductions` input cards (`proc_card` /
-  `run_card` / `customizecards` / `extramodels`) into `out_dir` and returns the process `NAME`.
+- **how to generate it** — `gridpack()` returns a `GridpackSpec` naming the generator,
+  `cards_template` (where the cards live) and `card_files` (which files must be there), and
+  `render_gridpack_cards(point, out_dir)` writes the point's cards into `out_dir` and returns
+  their `NAME`:
+
+    | generator | `GridpackSpec` | `render_gridpack_cards` writes |
+    |---|---|---|
+    | `MadGraph5_aMCatNLO` | `generator`, `cards_template` (`card_files` defaults to the four cards) | `<NAME>_proc_card.dat`, `_run_card.dat`, `_customizecards.dat`, `_extramodels.dat` |
+    | `Powheg` | also `card_files=("powheg.input",)`, `process` (the POWHEG-BOX process), `powheg_source` (the POWHEG-BOX source tarball), `scram_arch` and `cmssw` (the release to build in) | `<NAME>.input` |
+
+    A `Powheg` spec without the build fields is refused when it is made; how `MakeGridpack`
+    builds each is in [Tasks](../concepts/tasks.md#importgridpack-and-makegridpack).
 
 ### Optional overrides
 
@@ -82,7 +91,7 @@ models/                                 (the DSProdModels submodule, mounted at 
         ├── models/                     # (optional) custom generator models, when not centrally available
         └── 13p6TeV/                    # center-of-mass energy (LAST level)
             ├── cards/                  # genproductions cards, one directory per production mode
-            │   └── <production_mode>/   # proc_card, run_card, customizecards, extramodels
+            │   └── <production_mode>/   # proc_card, run_card, customizecards, extramodels (POWHEG: powheg.input)
             └── fragments/              # CMSSW gen fragments — one per final state
 ```
 
@@ -93,6 +102,11 @@ final state `2B2JLNu`), so a setup point reads like the dataset it produces.
 Only `plugin.py`, `cards/`, a gen fragment, and the READMEs are required; `filters/`, `scripts/`,
 and `models/` appear only when a model needs them. The plugin resolves its energy-specific inputs
 via `com_energy(era)` and fills in the per-point values (mass, …) when it renders the cards.
+
+A fragment is linked into the CMSSW release **by its file name**, and the releases are shared by
+every model, so fragment file names must be unique across models. When a fragment depends on more
+than the final state — the `H` fragments set the Higgs mass (`25:m0`) and differ between gluon
+fusion and VBF — the file name carries that too (`GluGluH_2Mu_M-115.py`).
 
 DSProd **walks this tree and loads every `plugin.py`**, so a model becomes available simply by
 adding its directory — there is no central registration list, and no `__init__.py`, to edit.

@@ -37,6 +37,19 @@ pulls roughly 610 MB of LFS content. Flag any script, workflow, documentation sn
 that adds `gridpacks` to a recursive submodule update, or that does not go through
 `setup_gridpacks.sh`.
 
+### A generated gridpack is accepted only after it has been opened
+
+`MakeGridpack` builds with `genproductions_scripts`, whose scripts report success whatever
+happened: POWHEG's `run_pwg_condor.py` ignores the status of the build it writes, and a failed
+build still leaves a tarball. `check_powheg_gridpack` (`dsprod/tasks.py`) is therefore the only
+guard between a broken POWHEG build and a production: it checks the members, the POWHEG-BOX
+`VERSION`, the process and release in `runcmsgrid.sh`, the card's parameters, the
+`NEVENTS`/`SEED` placeholders, the absence of `JHUGen.input` and of failed patches. Flag a change
+that stages a POWHEG tarball without it, loosens one of its checks, or lets the build inherit the
+job's environment (it runs from `env -i` in the release's container, because the release active
+there is baked into `runcmsgrid.sh` and set up again in every production job).
+`test/test_powheg_gridpack.py` runs the check against the central gridpacks on /cvmfs.
+
 ### Step chaining
 
 `dsprod/run_step.py` drives the per-step `cmsDriver` invocations. Each step's output is the next
@@ -155,13 +168,14 @@ repository and needs its own PR.
 
 ## Repository facts
 
-Verified 2026-08-27 (layout and pins 2026-10-09); re-check before relying on any of it.
+Verified 2026-08-27 (layout and pins 2026-10-09, generators 2026-12-10); re-check before relying on any of it.
 
 | | |
 |---|---|
 | Layout | `dsprod/` (`tasks.py`, `run_step.py`, `registry.py`, `config.py`, `crab.py`, `gridpack_store.py`, `law_gfal.py`, `law_wlcg.py`, `grid_tools.py`, `site_stats.py`, `watchdog.py`, `tools.py`, `processes/`), `config/`, `run_tools/` (`check_conditions.py`, `apply_format.sh`), `docs/`, `env.sh`, `setup_gridpacks.sh` |
 | Pins | `dsprod_pins` in `env.sh`: pip 26.0.1, luigi 3.7.3, law 0.1.21; the same in the `unit-tests` workflow, which runs Python 3.12 (see "Pinned installs") |
 | Submodules | `models` (`cms-flaf/DSProdModels`), `genproductions_scripts` (CERN GitLab), `gridpacks` (`cms-flaf/DSProdGridpacks`, **sparse LFS — use `setup_gridpacks.sh`**) |
+| Generators | `MakeGridpack` builds with `MadGraph5_aMCatNLO` (`gridpack_generation.sh`) or `Powheg` (`run_pwg_condor.py -p f` in the release and container the model's `GridpackSpec` names); models `X_HH` (MadGraph) and `H` (POWHEG) |
 | Configs | `config/global.yaml`, `config/conditions_Run3.yaml`, `config/law.cfg`. `config/user_custom.yaml` is the per-user override, layered on top of `global.yaml` and **gitignored** — a PR must never add it |
 | Workflows | `unit-tests`, `formatting-check`, `repo-sanity-checks`, `conditions-check` (also scheduled weekly), `deploy-docs` |
 | Docs | `docs/` with `mkdocs.yml`; verify with `mkdocs build --strict` |

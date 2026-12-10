@@ -1129,7 +1129,10 @@ def check_powheg_gridpack(tarball, spec, card, build_log):
             for key in ("numevts", "iseed"):
                 placeholder = {"numevts": "NEVENTS", "iseed": "SEED"}[key]
                 if packed.get(key) != f"{key} {placeholder}":
-                    problems.append(f"powheg.input has {packed.get(key)!r} for {key}")
+                    problems.append(
+                        f"powheg.input has {packed.get(key)!r} where runcmsgrid.sh needs the "
+                        f"placeholder '{key} {placeholder}'"
+                    )
             for key, line in wanted.items():
                 if key not in POWHEG_REWRITTEN_KEYS and packed.get(key) != line:
                     problems.append(
