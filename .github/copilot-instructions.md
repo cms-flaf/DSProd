@@ -97,6 +97,19 @@ group, and a listing that *failed* is not an empty listing. `exists()` answers b
 parent and caching the result, so that distinction has to survive the listing itself: it does
 because `gfal_ls_checked` raises rather than returning "empty" when it cannot reach the endpoint.
 
+### LHE seeds never repeat within a gridpack
+
+A branch's `seed` is its job index, not a generator seed. The LHE seed comes from
+`run_step.lhe_seed(era, seed_variant, seed)`: every (era, variant) owns a block, every job 8
+consecutive seeds (one per concurrent generator thread). One gridpack serves every era of a point
+and every point that shares it, and a gridpack run with a repeated seed repeats its events, so code
+that seeds `externalLHEProducer` any other way -- with the job index, with a value shared across
+eras, with fewer seeds than threads -- duplicates events silently. `LHE_SEED_ERAS` and a model's
+seed variants are append-only: reordering them moves the remaining jobs of a running production
+onto seeds already used. Every other engine is re-seeded per job by
+`RandomNumberServiceHelper.populate()`; dropping that brings back identical vertices in every job.
+`test/test_lhe_seeds.py` walks every job of every shipped setup.
+
 ### Pinned installs
 
 Everything `env.sh` installs with `pip` is pinned in one list, `dsprod_pins` in `env.sh` (pip

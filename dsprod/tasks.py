@@ -1265,6 +1265,9 @@ class RunProd(Task, HTCondorWorkflow, CrabWorkflow, law.LocalWorkflow):
                     fragment_path=fragment,
                     n_threads=int(self.n_cpus),
                     pileup_filelist=premix_list,
+                    lhe_seed=run_step.lhe_seed(
+                        era, self.process.seed_variant(point), seed
+                    ),
                 )
                 for version in self.era_nano_versions(era):
                     nano_out = run_step.run_nano(

@@ -195,6 +195,31 @@ concurrent hadronizer streams the draw a given record sees depends on which stre
 what that stream did before. So one attempt in a hundred failing is bad luck and the retry
 succeeds; a branch that comes up short on every attempt is a generator setting to fix.
 
+#### Random seeds
+
+The `seed` of a branch is its 1-based job index within its era and point: it names the staged
+file and the record, and it becomes the run number of the produced events. It is **not** the
+generator seed — on its own it restarts at 1 for every era and point, and one gridpack serves every
+era of a point (and every final state that shares it), so job *k* of each era would repeat the
+same LHE events.
+
+- **LHE seed.** `run_step.lhe_seed(era, variant, seed)` gives every job its own block of
+  `LHE_SEED_STRIDE` (8) consecutive seeds: one per generator that `ExternalLHEProducer` starts
+  when a fragment sets `generateConcurrently` (seeds `s`, `s+1`, …, one per thread), so a job may
+  run at most 8 threads. Each era (`LHE_SEED_ERAS`, append only) and each `seed_variant()` of the
+  process (see [Processes](../configuration/processes.md#optional-overrides)) owns a separate
+  range, all above the job indices the earlier scheme used as seeds, and below the 9×10⁸ that
+  POWHEG and MadGraph accept. `test/test_lhe_seeds.py` checks, over every job of every shipped
+  setup, that no two jobs reading one gridpack share a seed.
+- **Every other engine** — Pythia, vertex smearing, Geant4, pileup mixing — is given fresh random
+  seeds in every step of every job by CMSSW's `RandomNumberServiceHelper.populate()`, as central
+  production does. cmsDriver leaves the fixed `IOMC_cff` defaults otherwise, and CRAB's own
+  seeding never reaches DSProd's configs, so every job used to place its events at the same
+  vertices.
+
+Samples produced before this layout existed keep what they were made with: across eras, the
+same job index carries the same LHE events.
+
 `RunProd` requires the VOMS proxy, `InstallCMSSW` (for its era), and `MakeGridpack` (for its
 point). Its steps run `cmsDriver` with `--nThreads <n_cpus>` (4 by default, and a setup's
 [`resources:`](../configuration/prod-setups.md#what-a-job-asks-for) may set another), so
