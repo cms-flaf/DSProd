@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -892,6 +893,8 @@ class MakeGridpack(GridpackTask, HTCondorWorkflow, CrabWorkflow, law.LocalWorkfl
 
     def _generate(self, spec):
         """Render the process cards and run genproductions_scripts gridpack_generation.sh."""
+        if spec.generator == "Powheg":
+            return self._generate_powheg(spec)
         point = self.branch_data
         work_dir, is_tmp = self.law_job_home()
         try:
@@ -944,6 +947,218 @@ class MakeGridpack(GridpackTask, HTCondorWorkflow, CrabWorkflow, law.LocalWorkfl
             if is_tmp:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
+    def _generate_powheg(self, spec):
+        """Build a POWHEG gridpack in this job: `run_pwg_condor.py -p f` (compile, grids,
+        tarball) inside a `scram project` of the spec's release, in the cvmfs container of its OS.
+
+        `run_pwg_condor.py` reports success whatever happened -- it ignores the status of the
+        script it writes, which checks neither `pwhg_main` nor the patches -- so the tarball is
+        accepted only once `check_powheg_gridpack` has looked inside it.
+        """
+        point = self.branch_data
+        work_dir, is_tmp = self.law_job_home()
+        try:
+            name = self.process.render_gridpack_cards(
+                point, os.path.join(work_dir, "cards")
+            )
+            # one directory per gridpack: a batch job may run several branches in one job home
+            build = os.path.join(work_dir, f"powheg_{name}")
+            gen_bin = os.path.join(
+                self.ana_path(), "genproductions_scripts", "bin", "Powheg"
+            )
+            # copied, not linked: the container may not see the checkout, and the build would
+            # otherwise leave its products in the submodule's working tree
+            shutil.copytree(gen_bin, os.path.join(build, "Powheg"), symlinks=True)
+            card = os.path.join(build, f"{name}.input")
+            shutil.copy2(os.path.join(work_dir, "cards", f"{name}.input"), card)
+            with open(os.path.join(build, "build_gridpack.sh"), "w") as f:
+                f.write(powheg_build_script(spec, name))
+            ps_call(
+                [powheg_build_command(spec, "build_gridpack.sh")],
+                shell=True,
+                cwd=build,
+                verbose=1,
+            )
+            src = os.path.join(build, spec.cmssw, "src")
+            tarball = os.path.join(
+                src, f"{spec.process}_{spec.scram_arch}_{spec.cmssw}_{name}.tgz"
+            )
+            check_powheg_gridpack(
+                tarball, spec, card, os.path.join(src, f"run_full_{name}.log")
+            )
+            # stored as is under the store's fixed name: `run_generic_tarball_cvmfs.sh`
+            # unpacks with `tar -xaf`, which reads the gzip payload whatever the file is called
+            with self.output().localize("w") as out_local:
+                shutil.copy(tarball, out_local.abspath)
+        finally:
+            if is_tmp:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+
+#: cvmfs container per OS of a SCRAM architecture (slc7 releases need el7)
+POWHEG_CONTAINERS = {
+    "slc7": "/cvmfs/cms.cern.ch/common/cmssw-el7",
+    "el8": "/cvmfs/cms.cern.ch/common/cmssw-el8",
+    "el9": "/cvmfs/cms.cern.ch/common/cmssw-el9",
+}
+
+#: lines of powheg.input that genproductions' createTarBall_template.sh rewrites on purpose
+#: (placeholders, single-run mode, reweighting set-up), so they are not compared with the card
+POWHEG_REWRITTEN_KEYS = (
+    "numevts",
+    "iseed",
+    "withnegweights",
+    "manyseeds",
+    "parallelstage",
+    "xgriditeration",
+    "pdfreweight",
+    "storeinfo_rwgt",
+    "rwl_group_events",
+    "lhapdf6maxsets",
+    "rwl_file",
+    "rwl_format_rwgt",
+    "rwl_add",
+)
+
+#: what a working POWHEG gridpack holds (the central H gridpacks hold these and a few more)
+POWHEG_GRIDPACK_MEMBERS = (
+    "VERSION",
+    "powheg.input",
+    "pwg-rwl.dat",
+    "pwg-stat.dat",
+    "pwggrid.dat",
+    "pwgubound.dat",
+    "pwgxgrid.dat",
+    "pwhg_main",
+    "runcmsgrid.sh",
+)
+
+
+def powheg_build_script(spec, name):
+    """The bash script that builds `name` inside the container (run from the build dir)."""
+    source = spec.powheg_source
+    return f"""set -eo pipefail
+source /cvmfs/cms.cern.ch/cmsset_default.sh
+export SCRAM_ARCH={spec.scram_arch}
+scramv1 project CMSSW {spec.cmssw}
+cd {spec.cmssw}/src
+eval `scramv1 runtime -sh`
+cp -rp ../../Powheg/. .
+cp -p ../../{name}.input .
+# POWHEG_SOURCE has no command-line switch; this copy is the only one edited
+sed -i 's|^POWHEG_SOURCE = .*|POWHEG_SOURCE = "{source}"|' run_pwg_condor.py
+grep -qx 'POWHEG_SOURCE = "{source}"' run_pwg_condor.py
+python3 ./run_pwg_condor.py -p f -i {name}.input -m {spec.process} -f {name} -n 1000 -q none
+"""
+
+
+def powheg_build_command(spec, script):
+    """Run `script` in the container of the spec's OS with a clean environment: the job's own
+    CMSSW, LCG or python setup must not leak into the release the gridpack bakes in."""
+    os_tag = spec.scram_arch.split("_")[0]
+    if os_tag not in POWHEG_CONTAINERS:
+        raise ValueError(f"no container for SCRAM_ARCH {spec.scram_arch!r}")
+    home = os.environ.get("HOME", "/tmp")
+    tmp = os.environ.get("TMPDIR", "/tmp")
+    return (
+        f"{POWHEG_CONTAINERS[os_tag]} --command-to-run /usr/bin/env -i HOME={home} "
+        f"TMPDIR={tmp} PATH=/usr/bin:/bin bash {script}"
+    )
+
+
+def _powheg_active_lines(text):
+    """{key: line} of the active (not commented) parameter lines of a powheg.input."""
+    out = {}
+    for line in text.splitlines():
+        line = line.split("!")[0].strip()
+        if line and not line.startswith("#"):
+            out[line.split()[0]] = " ".join(line.split())
+    return out
+
+
+def check_powheg_gridpack(tarball, spec, card, build_log):
+    """Refuse a POWHEG gridpack that is not what `spec` and `card` describe.
+
+    Every failure of the build -- a missing source tarball, a failed patch, a `pwhg_main` that
+    did not compile or that stopped in the grids -- still ends with `run_pwg_condor.py` exiting
+    0, and most still produce a tarball. So the tarball is opened and checked for the files a
+    working gridpack has, the POWHEG-BOX version, the release `runcmsgrid.sh` will set up, the
+    card's parameters, and no JHUGen decay switched on behind the card's back.
+    """
+    problems = []
+    if not os.path.exists(tarball):
+        raise RuntimeError(f"POWHEG gridpack not produced: {tarball}")
+    if os.path.exists(build_log):
+        with open(build_log, errors="replace") as f:
+            failed = [
+                line.strip()
+                for line in f
+                if re.search(
+                    r"Hunk #\d+ FAILED|hunks? FAILED|can't find file to patch", line
+                )
+            ]
+        if failed:
+            # quoted here: the build log goes with the job directory
+            problems.append(f"a patch did not apply: {failed[:5]}")
+    else:
+        problems.append(f"build log {build_log} is missing")
+    with tarfile.open(tarball, "r:*") as tar:
+        members = {m.name[2:] if m.name.startswith("./") else m.name: m for m in tar}
+
+        def read(member):
+            return tar.extractfile(members[member]).read().decode(errors="replace")
+
+        missing = [m for m in POWHEG_GRIDPACK_MEMBERS if m not in members]
+        if missing:
+            problems.append(f"missing {missing}")
+        if "JHUGen.input" in members:
+            problems.append("it carries a JHUGen.input, i.e. a JHUGen decay")
+        if "VERSION" in members and read("VERSION").strip() != spec.powheg_source:
+            problems.append(
+                f"VERSION is {read('VERSION').strip()!r}, not {spec.powheg_source!r}"
+            )
+        if "runcmsgrid.sh" in members:
+            script = read("runcmsgrid.sh")
+            for expected in (
+                f'process="{spec.process}"',
+                f"scram_arch_version={spec.scram_arch}",
+                f"cmssw_version={spec.cmssw}",
+            ):
+                if expected not in script:
+                    problems.append(f"runcmsgrid.sh lacks {expected!r}")
+        if "pwg-stat.dat" in members:
+            xsec = re.search(
+                r"total \(btilde\+remnants\) cross section in pb\s+(\S+)",
+                read("pwg-stat.dat"),
+            )
+            try:
+                positive = xsec is not None and float(xsec.group(1)) > 0
+            except ValueError:
+                positive = False
+            if not positive:
+                problems.append("pwg-stat.dat holds no positive total cross section")
+        if "powheg.input" in members:
+            packed = _powheg_active_lines(read("powheg.input"))
+            with open(card) as f:
+                wanted = _powheg_active_lines(f.read())
+            for key in ("numevts", "iseed"):
+                placeholder = {"numevts": "NEVENTS", "iseed": "SEED"}[key]
+                if packed.get(key) != f"{key} {placeholder}":
+                    problems.append(
+                        f"powheg.input has {packed.get(key)!r} where runcmsgrid.sh needs the "
+                        f"placeholder '{key} {placeholder}'"
+                    )
+            for key, line in wanted.items():
+                if key not in POWHEG_REWRITTEN_KEYS and packed.get(key) != line:
+                    problems.append(
+                        f"powheg.input has {packed.get(key)!r} where the card has {line!r}"
+                    )
+            extra = sorted(set(packed) - set(wanted) - set(POWHEG_REWRITTEN_KEYS))
+            if extra:
+                problems.append(f"powheg.input sets {extra}, which the card does not")
+    if problems:
+        raise RuntimeError(f"POWHEG gridpack {tarball} refused: " + "; ".join(problems))
+
 
 class CollectGridpacks(Task):
     """Collect the gridpacks this setup produced into the local DSProdGridpacks checkout.
@@ -982,6 +1197,18 @@ class CollectGridpacks(Task):
                 ("genproductions_scripts", "genproductions_scripts"),
             )
         )
+        models_commit = _git_head(os.path.join(self.ana_path(), "models"))
+        if spec.generator == "Powheg":
+            tool = (
+                f"`genproductions_scripts/bin/Powheg/run_pwg_condor.py -p f` (POWHEG-BOX process "
+                f"`{spec.process}`, source `{spec.powheg_source}`) in a `scram project` of "
+                f"`{spec.cmssw}` / `{spec.scram_arch}`, the release its `runcmsgrid.sh` sets up "
+                "at LHE time,"
+            )
+        else:
+            tool = (
+                f"`genproductions_scripts/bin/{spec.generator}/gridpack_generation.sh`"
+            )
         return f"""# {name}
 
 Point parameters: {params or "none"}.
@@ -989,8 +1216,8 @@ Point parameters: {params or "none"}.
 ## Origin
 
 **Generated by DSProd** (setup `{self.setup_name}`) on {datetime.date.today().isoformat()}, with
-`genproductions_scripts/bin/{spec.generator}/gridpack_generation.sh` from the cards in
-[DSProdModels `{cards}`](https://github.com/cms-flaf/DSProdModels/tree/main/{cards}).
+{tool} from the cards in
+[DSProdModels `{cards}`](https://github.com/cms-flaf/DSProdModels/tree/{models_commit}/{cards}).
 
 Exact code it was produced with:
 
