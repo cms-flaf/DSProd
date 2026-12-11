@@ -1175,6 +1175,20 @@ class RunProd(Task, HTCondorWorkflow, CrabWorkflow, law.LocalWorkflow):
     tolerance = copy_param(HTCondorWorkflow.tolerance, 0.05)
 
     def create_branch_map(self):
+        # a seed that cannot be placed -- an era without a seed block, a final state without a
+        # seed variant, too many jobs or threads -- is refused here, at submission, rather than
+        # in every job of the production
+        if int(self.n_cpus) > run_step.LHE_SEED_STRIDE:
+            raise ValueError(
+                f"--n-cpus {self.n_cpus}: a job may run at most {run_step.LHE_SEED_STRIDE} "
+                "threads, the LHE seeds reserved per job"
+            )
+        for era in self.prod_eras:
+            for point in self.prod_points:
+                if point.n_jobs(era):
+                    run_step.lhe_seed(
+                        era, self.process.seed_variant(point), point.n_jobs(era)
+                    )
         return dict(enumerate(runprod_branches(self.prod_eras, self.prod_points)))
 
     def workflow_requires(self):
@@ -1265,6 +1279,9 @@ class RunProd(Task, HTCondorWorkflow, CrabWorkflow, law.LocalWorkflow):
                     fragment_path=fragment,
                     n_threads=int(self.n_cpus),
                     pileup_filelist=premix_list,
+                    lhe_seed=run_step.lhe_seed(
+                        era, self.process.seed_variant(point), seed
+                    ),
                 )
                 for version in self.era_nano_versions(era):
                     nano_out = run_step.run_nano(

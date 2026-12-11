@@ -58,8 +58,17 @@ the store has it, and `MakeGridpack` generates it otherwise. So the plugin provi
 
 ### Optional overrides
 
-`point_name`, `gridpack_name`, `gridpack_rel_path`, `xsec`, `filter_efficiency`, and `validate`
-have sensible defaults and can be overridden when a process needs them.
+`point_name`, `gridpack_name`, `gridpack_rel_path`, `seed_variant`, `xsec`, `filter_efficiency`,
+and `validate` have sensible defaults and can be overridden when a process needs them.
+
+`seed_variant(point)` must be overridden by a model whose points **share a gridpack**: it returns a
+small integer (0–15) that tells those points apart, and RunProd derives each job's LHE seed from
+its era, this number and its job index ([Random seeds](../concepts/tasks.md#random-seeds)). Points
+of one gridpack with the same value would generate the same LHE events. `X_HH` returns one value
+per final state (`FINAL_STATE_SEED_VARIANTS`), since its final states share their gridpacks across
+the bbWW and bbττ setups. A value is fixed once produced — changing it re-seeds the remaining jobs
+— so new entries are appended, never renumbered. The default, 0, is right when every gridpack
+serves a single point.
 
 A plugin lives in the `models` submodule and imports DSProd's framework classes, so it is
 usable only inside a DSProd checkout (not as a standalone library). It resolves its cards and

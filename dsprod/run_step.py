@@ -33,6 +33,63 @@ SINGULARITY = {
     "el9": "/cvmfs/cms.cern.ch/common/cmssw-el9",
 }
 
+#: Eras in the order their LHE seed blocks are laid out. Append only: a reordering or removal
+#: moves the seeds of every era behind it onto ranges other productions already used.
+LHE_SEED_ERAS = ("Run3_2022", "Run3_2022EE", "Run3_2023", "Run3_2023BPix", "Run3_2024")
+#: seeds reserved per job: with `generateConcurrently` the ExternalLHEProducer runs one
+#: generator per thread, with seeds `seed`, `seed + 1`, ... (CMSSW `ExternalLHEProducer.cc`)
+LHE_SEED_STRIDE = 8
+LHE_SEED_MAX_JOBS = 100_000
+LHE_SEED_VARIANTS = 16
+#: Two reasons for the offset. Above it the MadGraph LO script uses the seed as given:
+#: genproductions' runcmsgrid_LO.sh multiplies a seed by 10 unless that exceeds 89999990
+#: (`run_random_start=$(($rnum*10))`, bin/MadGraph5_aMCatNLO/runcmsgrid_LO.sh:83-88), which would
+#: put small seeds onto the blocks of other eras. And it is far above every seed the job-index
+#: scheme gave out (at most a few thousand), so a job never repeats the events of one that ran
+#: under that scheme.
+LHE_SEED_BASE = 9_000_000
+#: the largest seed CMS hands a generator: RandomNumberServiceHelper.populate() draws up to this
+#: (`_MAXINT`, IOMC/RandomEngine/python/RandomServiceHelper.py), so every generator accepts it
+LHE_SEED_MAX = 900_000_000
+
+#: Every other engine (Pythia, vertex smearing, Geant4, pileup mixing) is given fresh random
+#: seeds in every step of every job, as central production does: cmsDriver leaves the fixed
+#: defaults of `IOMC_cff`, and CRAB's seeding never reaches these configs (its PSet is a dummy),
+#: so every job used to place its events at the same ~1000 vertices. ONE line: cmsDriver's
+#: `ConfigBuilder.addCustomiseCmdLine` runs every `--customise_commands` line in its own `exec()`,
+#: so a name imported on one line is undefined on the next.
+RANDOMIZE_SEEDS = (
+    "from IOMC.RandomEngine.RandomServiceHelper import RandomNumberServiceHelper; "
+    "RandomNumberServiceHelper(process.RandomNumberGeneratorService)"
+    '.populate("externalLHEProducer")'
+)
+
+
+def lhe_seed(era, variant, seed):
+    """First LHE generator seed of RunProd job `seed` (its 1-based job index) of a point.
+
+    The job index alone restarts at 1 for every era and point, and one gridpack serves every era
+    of a point and every point that shares it, so job k repeated the LHE events of job k in every
+    other era -- and with concurrent generation job k+1 repeated three of the four generators of
+    job k. Each (era, variant) pair owns its own block of seeds, and each job its own
+    `LHE_SEED_STRIDE` consecutive seeds inside it (`variant`: `seed_variant()` of the process).
+    """
+    if era not in LHE_SEED_ERAS:
+        raise ValueError(
+            f"era {era!r} has no LHE seed block; append it to LHE_SEED_ERAS (never insert)"
+        )
+    if not 0 <= variant < LHE_SEED_VARIANTS:
+        raise ValueError(
+            f"seed variant {variant} is outside 0..{LHE_SEED_VARIANTS - 1}"
+        )
+    if not 1 <= seed <= LHE_SEED_MAX_JOBS:
+        raise ValueError(f"job index {seed} is outside 1..{LHE_SEED_MAX_JOBS}")
+    block = LHE_SEED_ERAS.index(era) * LHE_SEED_VARIANTS + variant
+    first = LHE_SEED_BASE + (block * LHE_SEED_MAX_JOBS + seed - 1) * LHE_SEED_STRIDE
+    if first + LHE_SEED_STRIDE - 1 > LHE_SEED_MAX:
+        raise ValueError(f"LHE seed {first} of {era} exceeds {LHE_SEED_MAX}")
+    return first
+
 
 def resolve_step_params(conditions, era, step, version=None):
     """Layered merge: default + default_step[step] + era.default + era[step] (+ NANO version)."""
@@ -95,16 +152,30 @@ def build_cmsdriver(
     fragment_rel=None,
     n_threads=1,
     pileup_filelist=None,
+    lhe_seed=None,
 ):
-    """Assemble the cmsDriver.py command line for one step."""
+    """Assemble the cmsDriver.py command line for one step.
+
+    `seed` is the job index (the run number of the produced events); `lhe_seed`, required by
+    the LHEGS step, is the first LHE generator seed (`lhe_seed()`).
+    """
     out = fileout or f"{step}.root"
+    threads = int(step_params.get("nThreads", n_threads))
     customise_commands = ["process.MessageLogger.cerr.FwkReport.reportEvery = 100"]
+    customise_commands.append(RANDOMIZE_SEEDS)
 
     cmd = "cmsDriver.py"
     if step == "LHEGS":
+        if lhe_seed is None:
+            raise ValueError("the LHEGS step needs an LHE seed (run_step.lhe_seed)")
+        if threads > LHE_SEED_STRIDE:
+            raise ValueError(
+                f"{threads} threads would run LHE generators past the {LHE_SEED_STRIDE} "
+                "seeds reserved per job"
+            )
         cmd += f" {fragment_rel}"
         customise_commands += [
-            f"process.RandomNumberGeneratorService.externalLHEProducer.initialSeed=int({seed})",
+            f"process.RandomNumberGeneratorService.externalLHEProducer.initialSeed=int({lhe_seed})",
             f'process.externalLHEProducer.args = cms.vstring("{gridpack}")',
             f"process.externalLHEProducer.nEvents = cms.untracked.uint32({n_evt})",
             f"process.source.firstRun = cms.untracked.uint32({seed})",
@@ -119,7 +190,7 @@ def build_cmsdriver(
     # the job's core allocation, unless the conditions pin a per-step value; cmsDriver
     # derives numberOfStreams from it. A single-threaded cmsRun in a multi-core slot wastes
     # the extra cores and does not get any faster.
-    cmd += f" --mc -n {n_evt} --nThreads {int(step_params.get('nThreads', n_threads))}"
+    cmd += f" --mc -n {n_evt} --nThreads {threads}"
     pileup = step_params.get("pileup_input")
     if pileup and pileup_filelist and str(pileup).startswith(("dbs:", "das:")):
         # resolved once by PremixFileList instead of by a DAS query in every job
@@ -173,6 +244,7 @@ def run_step(
     n_threads=1,
     pileup_filelist=None,
     verbose=1,
+    lhe_seed=None,
 ):
     """Run one cmsDriver step in its CMSSW env, in work_dir."""
     fragment_rel = (
@@ -189,6 +261,7 @@ def run_step(
         fragment_rel=fragment_rel,
         n_threads=n_threads,
         pileup_filelist=pileup_filelist,
+        lhe_seed=lhe_seed,
     )
     from .tools import ps_call
 
@@ -239,6 +312,7 @@ def run_chain(
     n_threads=1,
     pileup_filelist=None,
     verbose=1,
+    lhe_seed=None,
 ):
     """Run the linear prod_steps[first_step..last_step] in work_dir, chaining outputs.
 
@@ -268,6 +342,7 @@ def run_chain(
             n_threads=n_threads,
             pileup_filelist=pileup_filelist,
             verbose=verbose,
+            lhe_seed=lhe_seed,
         )
         prev = out
         last_out = os.path.join(work_dir, out)
