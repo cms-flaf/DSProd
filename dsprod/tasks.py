@@ -253,6 +253,27 @@ def _git_head(path):
         return "unknown"
 
 
+def _setup_lhe_seed_intervals(process, eras, points, selected_jobs=None):
+    """`(gridpack, era, dataset, params, n_jobs)` entries for LHE seed validation."""
+    selected_jobs = selected_jobs or {}
+    intervals = []
+    for era in eras:
+        for point in points:
+            dataset = process.point_name(point)
+            n_jobs = max(point.n_jobs(era), selected_jobs.get((era, dataset), 0))
+            if n_jobs:
+                intervals.append(
+                    (
+                        process.gridpack_rel_path(point, era),
+                        era,
+                        dataset,
+                        point.params,
+                        n_jobs,
+                    )
+                )
+    return intervals
+
+
 def runprod_branches(eras, points):
     """Ordered (era, point_index, seed) list — the single source of RunProd branch numbering.
 
@@ -377,15 +398,24 @@ class Task(law.Task):
         super(Task, self).__init__(*args, **kwargs)
         setup_path = self.to_abs(self.setup)
         if Task.setup_path is None:
-            Task.prod_setup = load_setup(setup_path)
-            cond_path = self.to_abs(Task.prod_setup["conditions"])
-            with open(cond_path, "r") as f:
-                Task.conditions = yaml.safe_load(f)
-            Task.process = registry.get_process(Task.prod_setup["process"])
-            Task.all_points = Task.process.enumerate_points(Task.prod_setup)
-            Task.setup_path = setup_path
-            if self.test == 0:
-                self._validate_merge_granularity()
+            try:
+                Task.prod_setup = load_setup(setup_path)
+                cond_path = self.to_abs(Task.prod_setup["conditions"])
+                with open(cond_path, "r") as f:
+                    Task.conditions = yaml.safe_load(f)
+                Task.process = registry.get_process(Task.prod_setup["process"])
+                Task.all_points = Task.process.enumerate_points(Task.prod_setup)
+                if self.test == 0:
+                    self._validate_merge_granularity()
+                self._validate_lhe_seeds()
+                Task.setup_path = setup_path
+            except Exception:
+                Task.setup_path = None
+                Task.prod_setup = None
+                Task.conditions = None
+                Task.process = None
+                Task.all_points = None
+                raise
         if setup_path != Task.setup_path:
             raise RuntimeError(
                 f"Inconsistent setup path: {setup_path} != {Task.setup_path}"
@@ -393,6 +423,7 @@ class Task(law.Task):
         self.prod_setup = Task.prod_setup
         self.conditions = Task.conditions
         self.process = Task.process
+        self.all_points = Task.all_points
         self.prod_eras = select_by_pattern(
             Task.prod_setup["eras"], self.eras, "--eras", self.setup
         )
@@ -446,6 +477,18 @@ class Task(law.Task):
                 f"files_per_merge ({per_file}), otherwise the last merged file of a sample is "
                 f"incomplete:\n  {shown}{more}"
             )
+
+    def _validate_lhe_seeds(self):
+        """Refuse a setup whose job counts exceed the LHE seed budget or overlap on a gridpack.
+
+        Checked on the setup itself, so any task refuses it before submitting gridpack or
+        production jobs, not only `RunProd`.
+        """
+        run_step.validate_lhe_seeds(
+            _setup_lhe_seed_intervals(
+                Task.process, Task.prod_setup["eras"], Task.all_points
+            )
+        )
 
     def _select_points(self, points):
         """Apply `--points`, the era selection and `--test`.
@@ -1402,6 +1445,40 @@ class RunProd(Task, HTCondorWorkflow, CrabWorkflow, law.LocalWorkflow):
     tolerance = copy_param(HTCondorWorkflow.tolerance, 0.05)
 
     def create_branch_map(self):
+        # a seed that cannot be placed -- too many threads, too many jobs, or overlapping LHE
+        # seed ranges on a shared gridpack -- is refused here, at submission, rather than in
+        # every job of the production
+        if int(self.n_cpus) > run_step.LHE_SEED_STRIDE:
+            raise ValueError(
+                f"--n-cpus {self.n_cpus}: a job may run at most {run_step.LHE_SEED_STRIDE} "
+                "threads, the LHE seeds reserved per job"
+            )
+        for era in self.prod_eras:
+            if era in self.conditions and "LHEGS" in self.conditions[era].get(
+                "prod_steps", ()
+            ):
+                lhegs_threads = int(
+                    run_step.resolve_step_params(self.conditions, era, "LHEGS").get(
+                        "nThreads", self.n_cpus
+                    )
+                )
+                if lhegs_threads > run_step.LHE_SEED_STRIDE:
+                    raise ValueError(
+                        f"{era}/LHEGS nThreads {lhegs_threads}: a job may run at most "
+                        f"{run_step.LHE_SEED_STRIDE} threads, the LHE seeds reserved per job"
+                    )
+        # validate across the entire setup (not only the --eras/--points slice) so a collision
+        # with another era or point sharing a gridpack is caught before submission
+        selected_jobs = {
+            (era, self.process.point_name(point)): point.n_jobs(era)
+            for era in self.prod_eras
+            for point in self.prod_points
+        }
+        run_step.validate_lhe_seeds(
+            _setup_lhe_seed_intervals(
+                self.process, self.prod_setup["eras"], self.all_points, selected_jobs
+            )
+        )
         return dict(enumerate(runprod_branches(self.prod_eras, self.prod_points)))
 
     def workflow_requires(self):
@@ -1492,6 +1569,9 @@ class RunProd(Task, HTCondorWorkflow, CrabWorkflow, law.LocalWorkflow):
                     fragment_path=fragment,
                     n_threads=int(self.n_cpus),
                     pileup_filelist=premix_list,
+                    lhe_seed=run_step.lhe_seed(
+                        era, self.process.point_name(point), point.params, seed
+                    ),
                 )
                 for version in self.era_nano_versions(era):
                     nano_out = run_step.run_nano(
