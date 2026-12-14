@@ -11,6 +11,7 @@ RunProd (dsprod/tasks.py) drives this: run the GEN..MINIAOD chain once in a work
 one NANO per version off the shared MiniAOD.
 """
 
+import hashlib
 import json
 import os
 
@@ -32,6 +33,155 @@ SINGULARITY = {
     "el8": "/cvmfs/cms.cern.ch/common/cmssw-el8",
     "el9": "/cvmfs/cms.cern.ch/common/cmssw-el9",
 }
+
+#: seeds reserved per job: with `generateConcurrently` ExternalLHEProducer runs one generator per
+#: thread (`seed`, `seed + 1`, ..., CMSSW `ExternalLHEProducer.cc:252,273`), and MadGraph LO's
+#: multi-iteration loop runs up to 9 iterations (`seed`, `seed + 1`, ...,
+#: `genproductions_scripts/bin/MadGraph5_aMCatNLO/runcmsgrid_LO.sh:87,93`).
+LHE_SEED_STRIDE = 16
+#: Two reasons for the offset. Above it the MadGraph LO script uses the seed as given:
+#: genproductions' runcmsgrid_LO.sh multiplies a seed by 10 unless that exceeds 89999990
+#: (`run_random_start=$(($rnum*10))`, bin/MadGraph5_aMCatNLO/runcmsgrid_LO.sh:83-88), which would
+#: shift small seeds into another range. And it is far above every seed the job-index scheme gave
+#: out (at most a few thousand), so a job never repeats the events of one that ran under that
+#: scheme.
+LHE_SEED_BASE = 9_000_000
+#: the largest seed CMS hands a generator: RandomNumberServiceHelper.populate() draws up to this
+#: (`_MAXINT`, IOMC/RandomEngine/python/RandomServiceHelper.py:220), POWHEG's RM48IN accepts
+#: 1..900_000_000 (`POWHEG-BOX/random.f`), and MadGraph5's ranmar ceiling is 30081**2 =
+#: 904_866_561 (`ranmar.f:41`), leaving room for MadSpin's +1_000_000 offset
+#: (`runcmsgrid_LO.sh:168`, `runcmsgrid_NLO.sh:88`).
+LHE_SEED_MAX = 900_000_000
+#: number of disjoint `LHE_SEED_STRIDE`-wide slots in `[LHE_SEED_BASE, LHE_SEED_MAX]`
+LHE_SEED_SLOTS = (LHE_SEED_MAX - LHE_SEED_BASE + 1) // LHE_SEED_STRIDE
+
+#: `Point.params` keys that describe job splitting rather than the physics point; excluded from
+#: the LHE seed key so moving `events_per_job` between setup and point levels does not move seeds.
+_LHE_SEED_IGNORED_PARAM_KEYS = frozenset({"events_total", "events_per_job"})
+
+#: Every other engine (Pythia, vertex smearing, Geant4, pileup mixing) is given fresh random
+#: seeds in every step of every job, as central production does: cmsDriver leaves the fixed
+#: defaults of `IOMC_cff`, and CRAB's seeding never reaches these configs (its PSet is a dummy),
+#: so every job used to place its events at the same ~1000 vertices. ONE line: cmsDriver's
+#: `ConfigBuilder.addCustomiseCmdLine` runs every `--customise_commands` line in its own `exec()`,
+#: so a name imported on one line is undefined on the next.
+RANDOMIZE_SEEDS = (
+    "from IOMC.RandomEngine.RandomServiceHelper import RandomNumberServiceHelper; "
+    "RandomNumberServiceHelper(process.RandomNumberGeneratorService)"
+    '.populate("externalLHEProducer")'
+)
+
+
+def lhe_seed_slots():
+    """Number of disjoint `LHE_SEED_STRIDE`-wide slots in `[LHE_SEED_BASE, LHE_SEED_MAX]`."""
+    slots = (LHE_SEED_MAX - LHE_SEED_BASE + 1) // LHE_SEED_STRIDE
+    if slots < 1:
+        raise ValueError(
+            f"no LHE seed slot of stride {LHE_SEED_STRIDE} fits in "
+            f"[{LHE_SEED_BASE}, {LHE_SEED_MAX}]"
+        )
+    return slots
+
+
+def _normalize_lhe_seed_params(params):
+    if params is None:
+        return {}
+    if isinstance(params, dict):
+        return {
+            k: v for k, v in params.items() if k not in _LHE_SEED_IGNORED_PARAM_KEYS
+        }
+    return params
+
+
+def lhe_seed_start_slot(era, dataset, params=None):
+    """Starting slot in `0..lhe_seed_slots() - 1` for `(era, dataset, params)`.
+
+    Derived from SHA-256 over canonical JSON `[era, dataset, params]`, so adding or reordering
+    eras (e.g. Run 2), adding decays sharing a gridpack, or varying multi-parameter grids (e.g.
+    non-resonant HH EFT) never shifts earlier seeds.
+    """
+    if not isinstance(era, str) or not era:
+        raise ValueError(f"era must be a non-empty string, got {era!r}")
+    if not isinstance(dataset, str) or not dataset:
+        raise ValueError(f"dataset must be a non-empty string, got {dataset!r}")
+    key = json.dumps(
+        [era, dataset, _normalize_lhe_seed_params(params)],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    digest = hashlib.sha256(key.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % lhe_seed_slots()
+
+
+def lhe_seed(era, dataset, params, seed):
+    """First LHE generator seed of RunProd job `seed` (its 1-based job index) of a point.
+
+    The job index alone restarts at 1 for every era and point, and one gridpack serves every era
+    of a point and every point that shares it, so job k repeated the LHE events of job k in every
+    other era -- and with concurrent generation job k+1 repeated three of the four generators of
+    job k. Hashing `(era, dataset, params)` places each `(era, point)` at a deterministic starting
+    slot inside `[LHE_SEED_BASE, LHE_SEED_MAX]` and steps sequentially by `LHE_SEED_STRIDE` per
+    job: consecutive jobs never overlap, top-ups extend the same sequence, and new eras or
+    multi-parameter points never shift earlier seeds.
+    """
+    n_slots = lhe_seed_slots()
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 1 <= seed <= n_slots:
+        raise ValueError(f"job index {seed} is outside 1..{n_slots}")
+    slot = (lhe_seed_start_slot(era, dataset, params) + seed - 1) % n_slots
+    first = LHE_SEED_BASE + slot * LHE_SEED_STRIDE
+    if first + LHE_SEED_STRIDE - 1 > LHE_SEED_MAX:
+        raise ValueError(f"LHE seed {first} of {era}/{dataset} exceeds {LHE_SEED_MAX}")
+    return first
+
+
+def validate_lhe_seeds(intervals):
+    """Refuse a set of `(gridpack, era, dataset, params, n_jobs)` entries if any job count
+    exceeds the slot budget or any two entries sharing a gridpack overlap in LHE seed space.
+    """
+    n_slots = lhe_seed_slots()
+    by_gridpack = {}
+    totals = {}
+    for gridpack, era, dataset, params, n_jobs in intervals:
+        if isinstance(n_jobs, bool) or not isinstance(n_jobs, int) or n_jobs < 1:
+            raise ValueError(
+                f"{era}/{dataset}: job count {n_jobs!r} must be a positive integer"
+            )
+        if n_jobs > n_slots:
+            raise ValueError(
+                f"{era}/{dataset}: {n_jobs} jobs exceeds the maximum {n_slots} allowed "
+                f"LHE seed slots (stride {LHE_SEED_STRIDE})"
+            )
+        start = lhe_seed_start_slot(era, dataset, params)
+        label = f"{era}/{dataset}"
+        totals[gridpack] = totals.get(gridpack, 0) + n_jobs
+        segs = by_gridpack.setdefault(gridpack, [])
+        end = start + n_jobs
+        if end <= n_slots:
+            segs.append((start, end, label))
+        else:
+            segs.append((start, n_slots, label))
+            segs.append((0, end - n_slots, label))
+
+    for gridpack, total in totals.items():
+        if total > n_slots:
+            raise ValueError(
+                f"gridpack {gridpack!r}: {total} total jobs exceeds the maximum {n_slots} "
+                f"allowed LHE seed slots (stride {LHE_SEED_STRIDE})"
+            )
+        segments = by_gridpack[gridpack]
+        segments.sort(key=lambda item: (item[0], item[1]))
+        prev_end, prev_label = -1, None
+        for seg_start, seg_end, label in segments:
+            if seg_start < prev_end:
+                seed = LHE_SEED_BASE + seg_start * LHE_SEED_STRIDE
+                raise ValueError(
+                    f"LHE seed collision on gridpack {gridpack!r} at seed {seed}: "
+                    f"{prev_label} and {label} overlap"
+                )
+            if seg_end > prev_end:
+                prev_end, prev_label = seg_end, label
 
 
 def resolve_step_params(conditions, era, step, version=None):
@@ -95,16 +245,30 @@ def build_cmsdriver(
     fragment_rel=None,
     n_threads=1,
     pileup_filelist=None,
+    lhe_seed=None,
 ):
-    """Assemble the cmsDriver.py command line for one step."""
+    """Assemble the cmsDriver.py command line for one step.
+
+    `seed` is the job index (the run number of the produced events); `lhe_seed`, required by
+    the LHEGS step, is the first LHE generator seed (`lhe_seed()`).
+    """
     out = fileout or f"{step}.root"
+    threads = int(step_params.get("nThreads", n_threads))
     customise_commands = ["process.MessageLogger.cerr.FwkReport.reportEvery = 100"]
+    customise_commands.append(RANDOMIZE_SEEDS)
 
     cmd = "cmsDriver.py"
     if step == "LHEGS":
+        if lhe_seed is None:
+            raise ValueError("the LHEGS step needs an LHE seed (run_step.lhe_seed)")
+        if threads > LHE_SEED_STRIDE:
+            raise ValueError(
+                f"{threads} threads would run LHE generators past the {LHE_SEED_STRIDE} "
+                "seeds reserved per job"
+            )
         cmd += f" {fragment_rel}"
         customise_commands += [
-            f"process.RandomNumberGeneratorService.externalLHEProducer.initialSeed=int({seed})",
+            f"process.RandomNumberGeneratorService.externalLHEProducer.initialSeed=int({lhe_seed})",
             f'process.externalLHEProducer.args = cms.vstring("{gridpack}")',
             f"process.externalLHEProducer.nEvents = cms.untracked.uint32({n_evt})",
             f"process.source.firstRun = cms.untracked.uint32({seed})",
@@ -119,7 +283,7 @@ def build_cmsdriver(
     # the job's core allocation, unless the conditions pin a per-step value; cmsDriver
     # derives numberOfStreams from it. A single-threaded cmsRun in a multi-core slot wastes
     # the extra cores and does not get any faster.
-    cmd += f" --mc -n {n_evt} --nThreads {int(step_params.get('nThreads', n_threads))}"
+    cmd += f" --mc -n {n_evt} --nThreads {threads}"
     pileup = step_params.get("pileup_input")
     if pileup and pileup_filelist and str(pileup).startswith(("dbs:", "das:")):
         # resolved once by PremixFileList instead of by a DAS query in every job
@@ -173,6 +337,7 @@ def run_step(
     n_threads=1,
     pileup_filelist=None,
     verbose=1,
+    lhe_seed=None,
 ):
     """Run one cmsDriver step in its CMSSW env, in work_dir."""
     fragment_rel = (
@@ -189,6 +354,7 @@ def run_step(
         fragment_rel=fragment_rel,
         n_threads=n_threads,
         pileup_filelist=pileup_filelist,
+        lhe_seed=lhe_seed,
     )
     from .tools import ps_call
 
@@ -239,6 +405,7 @@ def run_chain(
     n_threads=1,
     pileup_filelist=None,
     verbose=1,
+    lhe_seed=None,
 ):
     """Run the linear prod_steps[first_step..last_step] in work_dir, chaining outputs.
 
@@ -268,6 +435,7 @@ def run_chain(
             n_threads=n_threads,
             pileup_filelist=pileup_filelist,
             verbose=verbose,
+            lhe_seed=lhe_seed,
         )
         prev = out
         last_out = os.path.join(work_dir, out)

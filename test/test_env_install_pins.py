@@ -925,16 +925,24 @@ class EnvShBuildsWhatThePinsName(unittest.TestCase):
                         f.write(MARKER)
                 else:
                     os.symlink(nowhere, self.soft)
+                # probe the host's own mkdir (GNU coreutils prints "File exists", while
+                # Ubuntu 26.04's mkdir prints "Already exists"): env.sh must surface mkdir's exact
+                # error and nothing else
+                probe = subprocess.run(
+                    ["mkdir", "-p", self.soft],
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ, LC_ALL="C"),
+                )
+                self.assertNotEqual(probe.returncode, 0)
+                self.assertTrue(probe.stderr)
                 before = set(os.listdir(self.dir))
                 proc, log = self.run_guard(shell, "action", sigint=sigint, LC_ALL="C")
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertNotIn("env.sh done!", proc.stdout)
                 # mkdir's own error is all that is printed
                 self.assertEqual(proc.stdout, "")
-                self.assertEqual(
-                    proc.stderr,
-                    f"mkdir: cannot create directory '{self.soft}': File exists\n",
-                )
+                self.assertEqual(proc.stderr, probe.stderr)
                 self.assertNothingRan(log)
                 self.assertLessEqual(
                     set(os.listdir(self.dir)), before | {"data", f"log.{shell}"}
