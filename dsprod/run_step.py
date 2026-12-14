@@ -11,6 +11,7 @@ RunProd (dsprod/tasks.py) drives this: run the GEN..MINIAOD chain once in a work
 one NANO per version off the shared MiniAOD.
 """
 
+import hashlib
 import json
 import os
 
@@ -33,24 +34,30 @@ SINGULARITY = {
     "el9": "/cvmfs/cms.cern.ch/common/cmssw-el9",
 }
 
-#: Eras in the order their LHE seed blocks are laid out. Append only: a reordering or removal
-#: moves the seeds of every era behind it onto ranges other productions already used.
-LHE_SEED_ERAS = ("Run3_2022", "Run3_2022EE", "Run3_2023", "Run3_2023BPix", "Run3_2024")
-#: seeds reserved per job: with `generateConcurrently` the ExternalLHEProducer runs one
-#: generator per thread, with seeds `seed`, `seed + 1`, ... (CMSSW `ExternalLHEProducer.cc`)
-LHE_SEED_STRIDE = 8
-LHE_SEED_MAX_JOBS = 100_000
-LHE_SEED_VARIANTS = 16
+#: seeds reserved per job: with `generateConcurrently` ExternalLHEProducer runs one generator per
+#: thread (`seed`, `seed + 1`, ..., CMSSW `ExternalLHEProducer.cc:252,273`), and MadGraph LO's
+#: multi-iteration loop runs up to 9 iterations (`seed`, `seed + 1`, ...,
+#: `genproductions_scripts/bin/MadGraph5_aMCatNLO/runcmsgrid_LO.sh:87,93`).
+LHE_SEED_STRIDE = 16
 #: Two reasons for the offset. Above it the MadGraph LO script uses the seed as given:
 #: genproductions' runcmsgrid_LO.sh multiplies a seed by 10 unless that exceeds 89999990
 #: (`run_random_start=$(($rnum*10))`, bin/MadGraph5_aMCatNLO/runcmsgrid_LO.sh:83-88), which would
-#: put small seeds onto the blocks of other eras. And it is far above every seed the job-index
-#: scheme gave out (at most a few thousand), so a job never repeats the events of one that ran
-#: under that scheme.
+#: shift small seeds into another range. And it is far above every seed the job-index scheme gave
+#: out (at most a few thousand), so a job never repeats the events of one that ran under that
+#: scheme.
 LHE_SEED_BASE = 9_000_000
 #: the largest seed CMS hands a generator: RandomNumberServiceHelper.populate() draws up to this
-#: (`_MAXINT`, IOMC/RandomEngine/python/RandomServiceHelper.py), so every generator accepts it
+#: (`_MAXINT`, IOMC/RandomEngine/python/RandomServiceHelper.py:220), POWHEG's RM48IN accepts
+#: 1..900_000_000 (`POWHEG-BOX/random.f`), and MadGraph5's ranmar ceiling is 30081**2 =
+#: 904_866_561 (`ranmar.f:41`), leaving room for MadSpin's +1_000_000 offset
+#: (`runcmsgrid_LO.sh:168`, `runcmsgrid_NLO.sh:88`).
 LHE_SEED_MAX = 900_000_000
+#: number of disjoint `LHE_SEED_STRIDE`-wide slots in `[LHE_SEED_BASE, LHE_SEED_MAX]`
+LHE_SEED_SLOTS = (LHE_SEED_MAX - LHE_SEED_BASE + 1) // LHE_SEED_STRIDE
+
+#: `Point.params` keys that describe job splitting rather than the physics point; excluded from
+#: the LHE seed key so moving `events_per_job` between setup and point levels does not move seeds.
+_LHE_SEED_IGNORED_PARAM_KEYS = frozenset({"events_total", "events_per_job"})
 
 #: Every other engine (Pythia, vertex smearing, Geant4, pileup mixing) is given fresh random
 #: seeds in every step of every job, as central production does: cmsDriver leaves the fixed
@@ -65,30 +72,116 @@ RANDOMIZE_SEEDS = (
 )
 
 
-def lhe_seed(era, variant, seed):
+def lhe_seed_slots():
+    """Number of disjoint `LHE_SEED_STRIDE`-wide slots in `[LHE_SEED_BASE, LHE_SEED_MAX]`."""
+    slots = (LHE_SEED_MAX - LHE_SEED_BASE + 1) // LHE_SEED_STRIDE
+    if slots < 1:
+        raise ValueError(
+            f"no LHE seed slot of stride {LHE_SEED_STRIDE} fits in "
+            f"[{LHE_SEED_BASE}, {LHE_SEED_MAX}]"
+        )
+    return slots
+
+
+def _normalize_lhe_seed_params(params):
+    if params is None:
+        return {}
+    if isinstance(params, dict):
+        return {
+            k: v for k, v in params.items() if k not in _LHE_SEED_IGNORED_PARAM_KEYS
+        }
+    return params
+
+
+def lhe_seed_start_slot(era, dataset, params=None):
+    """Starting slot in `0..lhe_seed_slots() - 1` for `(era, dataset, params)`.
+
+    Derived from SHA-256 over canonical JSON `[era, dataset, params]`, so adding or reordering
+    eras (e.g. Run 2), adding decays sharing a gridpack, or varying multi-parameter grids (e.g.
+    non-resonant HH EFT) never shifts earlier seeds.
+    """
+    if not isinstance(era, str) or not era:
+        raise ValueError(f"era must be a non-empty string, got {era!r}")
+    if not isinstance(dataset, str) or not dataset:
+        raise ValueError(f"dataset must be a non-empty string, got {dataset!r}")
+    key = json.dumps(
+        [era, dataset, _normalize_lhe_seed_params(params)],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    digest = hashlib.sha256(key.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % lhe_seed_slots()
+
+
+def lhe_seed(era, dataset, params, seed):
     """First LHE generator seed of RunProd job `seed` (its 1-based job index) of a point.
 
     The job index alone restarts at 1 for every era and point, and one gridpack serves every era
     of a point and every point that shares it, so job k repeated the LHE events of job k in every
     other era -- and with concurrent generation job k+1 repeated three of the four generators of
-    job k. Each (era, variant) pair owns its own block of seeds, and each job its own
-    `LHE_SEED_STRIDE` consecutive seeds inside it (`variant`: `seed_variant()` of the process).
+    job k. Hashing `(era, dataset, params)` places each `(era, point)` at a deterministic starting
+    slot inside `[LHE_SEED_BASE, LHE_SEED_MAX]` and steps sequentially by `LHE_SEED_STRIDE` per
+    job: consecutive jobs never overlap, top-ups extend the same sequence, and new eras or
+    multi-parameter points never shift earlier seeds.
     """
-    if era not in LHE_SEED_ERAS:
-        raise ValueError(
-            f"era {era!r} has no LHE seed block; append it to LHE_SEED_ERAS (never insert)"
-        )
-    if not 0 <= variant < LHE_SEED_VARIANTS:
-        raise ValueError(
-            f"seed variant {variant} is outside 0..{LHE_SEED_VARIANTS - 1}"
-        )
-    if not 1 <= seed <= LHE_SEED_MAX_JOBS:
-        raise ValueError(f"job index {seed} is outside 1..{LHE_SEED_MAX_JOBS}")
-    block = LHE_SEED_ERAS.index(era) * LHE_SEED_VARIANTS + variant
-    first = LHE_SEED_BASE + (block * LHE_SEED_MAX_JOBS + seed - 1) * LHE_SEED_STRIDE
+    n_slots = lhe_seed_slots()
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 1 <= seed <= n_slots:
+        raise ValueError(f"job index {seed} is outside 1..{n_slots}")
+    slot = (lhe_seed_start_slot(era, dataset, params) + seed - 1) % n_slots
+    first = LHE_SEED_BASE + slot * LHE_SEED_STRIDE
     if first + LHE_SEED_STRIDE - 1 > LHE_SEED_MAX:
-        raise ValueError(f"LHE seed {first} of {era} exceeds {LHE_SEED_MAX}")
+        raise ValueError(f"LHE seed {first} of {era}/{dataset} exceeds {LHE_SEED_MAX}")
     return first
+
+
+def validate_lhe_seeds(intervals):
+    """Refuse a set of `(gridpack, era, dataset, params, n_jobs)` entries if any job count
+    exceeds the slot budget or any two entries sharing a gridpack overlap in LHE seed space.
+    """
+    n_slots = lhe_seed_slots()
+    by_gridpack = {}
+    totals = {}
+    for gridpack, era, dataset, params, n_jobs in intervals:
+        if isinstance(n_jobs, bool) or not isinstance(n_jobs, int) or n_jobs < 1:
+            raise ValueError(
+                f"{era}/{dataset}: job count {n_jobs!r} must be a positive integer"
+            )
+        if n_jobs > n_slots:
+            raise ValueError(
+                f"{era}/{dataset}: {n_jobs} jobs exceeds the maximum {n_slots} allowed "
+                f"LHE seed slots (stride {LHE_SEED_STRIDE})"
+            )
+        start = lhe_seed_start_slot(era, dataset, params)
+        label = f"{era}/{dataset}"
+        totals[gridpack] = totals.get(gridpack, 0) + n_jobs
+        segs = by_gridpack.setdefault(gridpack, [])
+        end = start + n_jobs
+        if end <= n_slots:
+            segs.append((start, end, label))
+        else:
+            segs.append((start, n_slots, label))
+            segs.append((0, end - n_slots, label))
+
+    for gridpack, total in totals.items():
+        if total > n_slots:
+            raise ValueError(
+                f"gridpack {gridpack!r}: {total} total jobs exceeds the maximum {n_slots} "
+                f"allowed LHE seed slots (stride {LHE_SEED_STRIDE})"
+            )
+        segments = by_gridpack[gridpack]
+        segments.sort(key=lambda item: (item[0], item[1]))
+        prev_end, prev_label = -1, None
+        for seg_start, seg_end, label in segments:
+            if seg_start < prev_end:
+                seed = LHE_SEED_BASE + seg_start * LHE_SEED_STRIDE
+                raise ValueError(
+                    f"LHE seed collision on gridpack {gridpack!r} at seed {seed}: "
+                    f"{prev_label} and {label} overlap"
+                )
+            if seg_end > prev_end:
+                prev_end, prev_label = seg_end, label
 
 
 def resolve_step_params(conditions, era, step, version=None):

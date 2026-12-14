@@ -21,6 +21,7 @@ import glob
 import os
 import re
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -32,8 +33,10 @@ if dsprod_repo not in sys.path:
 os.environ["ANALYSIS_PATH"] = dsprod_repo
 
 import luigi.task_register  # noqa: E402
+import yaml  # noqa: E402
 
 from dsprod import run_step  # noqa: E402
+from dsprod.processes.base import Point  # noqa: E402
 from dsprod.tasks import CollectGridpacks, Task  # noqa: E402
 
 from test_shipped_setups import (  # noqa: E402
@@ -46,14 +49,17 @@ SETUPS = sorted(glob.glob(os.path.join(dsprod_repo, "models", "*", "setups", "*.
 
 
 def shipped_jobs():
-    """(gridpack, generator, era, point name, variant, job index) of every job every shipped
-    setup defines.
+    """Return `(jobs, intervals)` for every job every shipped setup defines.
+
+    `jobs` holds `(gridpack, generator, era, dataset, params, job)`;
+    `intervals` holds `(gridpack, era, dataset, params, n_jobs)`.
 
     luigi caches task instances by their parameters and skips `__init__` on a hit, which would
     leave the setup cache empty here and in every later module that loads the same setup -- so
     both caches are emptied on the way out, also when a setup fails to load.
     """
     jobs = []
+    intervals = []
     try:
         for path in SETUPS:
             clear_setup_cache()
@@ -61,26 +67,34 @@ def shipped_jobs():
             CollectGridpacks(setup=path)
             process = Task.process
             for point in Task.all_points:
-                gridpack = process.gridpack_rel_path(point)
-                generator = process.gridpack(point).generator
-                variant = process.seed_variant(point)
+                dataset = process.point_name(point)
                 for era in Task.prod_setup["eras"]:
-                    for job in range(1, point.n_jobs(era) + 1):
+                    n_jobs = point.n_jobs(era)
+                    if not n_jobs:
+                        continue
+                    gridpack = process.gridpack_rel_path(point, era)
+                    generator = process.gridpack(point, era).generator
+                    intervals.append((gridpack, era, dataset, point.params, n_jobs))
+                    for job in range(1, n_jobs + 1):
                         jobs.append(
-                            (gridpack, generator, era, point.name, variant, job)
+                            (gridpack, generator, era, dataset, point.params, job)
                         )
     finally:
         clear_setup_cache()
         luigi.task_register.Register.clear_instance_cache()
-    return jobs
+    return jobs, intervals
 
 
 #: genproductions' runcmsgrid_LO.sh (bin/MadGraph5_aMCatNLO, lines 83-88) multiplies the seed by
-#: 10 unless that exceeds this, and then runs iteration c with seed+c
+#: 10 unless that exceeds this, and then runs iteration c with seed+c; line 168 offsets MadSpin
+#: by +1_000_000 (below MadGraph5's ranmar.f ceiling 30081**2 = 904_866_561).
 MADGRAPH_LO_X10_LIMIT = 89999990
+MADGRAPH_MADSPIN_OFFSET = 1_000_000
+MADGRAPH_RANMAR_MAX = 30081 * 30081
 MADGRAPH_LO_SCRIPT_LINES = (
     "run_random_start=$(($rnum*10))",
     'if [  $run_random_start -gt "89999990" ]; then',
+    "rnum2=$(($rnum+1000000))",
 )
 
 
@@ -90,21 +104,30 @@ def madgraph_lo_seed(seed):
 
 
 def repeated_seeds(jobs, first_seed, stride, effective=lambda generator, seed: seed):
-    """Seeds that two jobs of the same gridpack would both run: {gridpack: [(seed, jobs), ...]}.
+    """Seeds that two jobs of the same gridpack would both run: {gridpack: [(a, b), ...]}.
 
-    Each job owns `stride` consecutive seeds from its first; `effective` maps the seed CMSSW
-    passes onto the one the generator script runs with. Seeds are compared as the first seed of
-    each `stride` window, which is exact when every window starts on the same grid.
+    Each job owns `[first, first + stride)` from its `effective` seed; sorting by `first`
+    within each gridpack catches any overlapping pair, whether aligned to `stride` or not
+    (e.g. after MadGraph LO's x10).
     """
-    owners = collections.defaultdict(lambda: collections.defaultdict(list))
-    for gridpack, generator, era, name, variant, job in jobs:
-        first = effective(generator, first_seed(era, variant, job))
-        owners[gridpack][first // stride].append((era, name, job, first))
-    return {
-        gridpack: [who for who in windows.values() if len(who) > 1][:3]
-        for gridpack, windows in owners.items()
-        if any(len(who) > 1 for who in windows.values())
-    }
+    by_gridpack = collections.defaultdict(list)
+    for gridpack, generator, era, dataset, params, job in jobs:
+        first = effective(generator, first_seed(era, dataset, params, job))
+        by_gridpack[gridpack].append((first, era, dataset, job))
+    repeats = {}
+    for gridpack, entries in by_gridpack.items():
+        entries.sort(key=lambda item: item[0])
+        hits = []
+        prev = None
+        for entry in entries:
+            if prev is not None and entry[0] < prev[0] + stride:
+                hits.append((prev, entry))
+                if len(hits) >= 3:
+                    break
+            prev = entry
+        if hits:
+            repeats[gridpack] = hits
+    return repeats
 
 
 class TestLheSeedsAcrossShippedSetups(unittest.TestCase):
@@ -112,7 +135,7 @@ class TestLheSeedsAcrossShippedSetups(unittest.TestCase):
     def setUpClass(cls):
         before = snapshot_resources()
         try:
-            cls.jobs = shipped_jobs()
+            cls.jobs, cls.intervals = shipped_jobs()
         finally:
             restore_resources(before)
 
@@ -121,22 +144,44 @@ class TestLheSeedsAcrossShippedSetups(unittest.TestCase):
         self.assertTrue(self.jobs, "the shipped setups define no job")
 
     def test_the_check_catches_the_job_index_scheme(self):
-        """Negative control: the old seeds (the job index) repeat across eras and final states."""
-        old = repeated_seeds(self.jobs, lambda era, variant, job: job, 1)
+        """Negative control: the old seeds (the job index) repeat across eras and final states,
+        and `repeated_seeds` also catches unaligned overlaps straddling a multiple of `stride`.
+        """
+        old = repeated_seeds(self.jobs, lambda era, dataset, params, job: job, 1)
         self.assertTrue(
             old, "the uniqueness check does not see the job-index scheme repeat"
+        )
+        # unaligned windows [10_000_008, 10_000_024) and [10_000_016, 10_000_032) straddle 16
+        unaligned_overlap = [
+            ("gp", "MadGraph5_aMCatNLO", "Run3_2022", "A", {}, 1),
+            ("gp", "MadGraph5_aMCatNLO", "Run3_2023", "B", {}, 1),
+        ]
+        self.assertTrue(
+            repeated_seeds(
+                unaligned_overlap,
+                lambda era, *_: 10_000_008 if era == "Run3_2022" else 10_000_016,
+                16,
+            )
+        )
+        self.assertFalse(
+            repeated_seeds(
+                unaligned_overlap,
+                lambda era, *_: 10_000_008 if era == "Run3_2022" else 10_000_024,
+                16,
+            )
         )
 
     def test_no_two_jobs_of_one_gridpack_share_a_seed(self):
         stride = run_step.LHE_SEED_STRIDE
-        for first in {run_step.lhe_seed(e, v, j) for _, _, e, _, v, j in self.jobs}:
+        for first in {run_step.lhe_seed(e, d, p, j) for _, _, e, d, p, j in self.jobs}:
             self.assertEqual((first - run_step.LHE_SEED_BASE) % stride, 0)
+        run_step.validate_lhe_seeds(self.intervals)
         repeats = repeated_seeds(self.jobs, run_step.lhe_seed, stride)
         self.assertFalse(repeats, f"LHE seeds shared within a gridpack, e.g. {repeats}")
 
     def test_no_two_jobs_share_a_seed_as_madgraph_runs_it(self):
-        """The same, after runcmsgrid_LO.sh's x10 -- a layout that started at 1e6 collided
-        there (the x10 seeds of one block are the raw seeds of another)."""
+        """The same, after runcmsgrid_LO.sh's x10 -- a layout that started below 9e6 could
+        collide there (the x10 seed of one job lands on the raw seed of another)."""
 
         def effective(generator, seed):
             return madgraph_lo_seed(seed) if generator == "MadGraph5_aMCatNLO" else seed
@@ -146,15 +191,23 @@ class TestLheSeedsAcrossShippedSetups(unittest.TestCase):
         self.assertFalse(repeats, f"MadGraph LO seeds shared, e.g. {repeats}")
         # and the layout leaves the transform out altogether
         self.assertGreater(run_step.LHE_SEED_BASE * 10, MADGRAPH_LO_X10_LIMIT)
-        # negative control: with the 1e6 base first tried, job 7501 of the third 2022 final state
-        # ran (x10) the seed of job 1 of the first 2023 one -- same gridpack, same events
+        # negative control: with a 1e6 base, a job at seed 1_000_000 runs (x10) as 10_000_000,
+        # colliding with a second job whose raw seed is 10_000_000 (slot 562_500 above 1e6)
         pair = [
-            ("gp", "MadGraph5_aMCatNLO", "Run3_2022", "2B2Tau", 2, 7501),
-            ("gp", "MadGraph5_aMCatNLO", "Run3_2023", "2B2JLNu", 0, 1),
+            ("gp", "MadGraph5_aMCatNLO", "Run3_2022", "A", {}, 1),
+            ("gp", "MadGraph5_aMCatNLO", "Run3_2023", "B", {}, 1),
         ]
-        self.assertFalse(repeated_seeds(pair, run_step.lhe_seed, stride, effective))
-        with mock.patch.object(run_step, "LHE_SEED_BASE", 1_000_000):
-            self.assertTrue(repeated_seeds(pair, run_step.lhe_seed, stride, effective))
+        slot_for_10m = (10_000_000 - 1_000_000) // stride
+        with mock.patch.object(
+            run_step,
+            "lhe_seed_start_slot",
+            side_effect=lambda era, *_: 0 if era == "Run3_2022" else slot_for_10m,
+        ):
+            self.assertFalse(repeated_seeds(pair, run_step.lhe_seed, stride, effective))
+            with mock.patch.object(run_step, "LHE_SEED_BASE", 1_000_000):
+                self.assertTrue(
+                    repeated_seeds(pair, run_step.lhe_seed, stride, effective)
+                )
 
     def test_the_madgraph_script_still_does_what_is_modelled(self):
         script = os.path.join(
@@ -172,53 +225,178 @@ class TestLheSeedsAcrossShippedSetups(unittest.TestCase):
             self.assertIn(line, text)
 
     def test_seeds_stay_clear_of_the_old_scheme_and_the_generator_limit(self):
-        """No new seed equals a job index the old scheme handed out, none exceeds 9e8."""
+        """No new seed equals a job index the old scheme handed out, none exceeds 9e8, and
+        even MadSpin's +1e6 offset stays below MadGraph5's ranmar ceiling."""
         largest_job = max(job for *_, job in self.jobs)
         self.assertLess(largest_job, run_step.LHE_SEED_BASE)
         seeds = [
-            run_step.lhe_seed(era, variant, job)
-            for _, _, era, _, variant, job in self.jobs
+            run_step.lhe_seed(era, dataset, params, job)
+            for _, _, era, dataset, params, job in self.jobs
         ]
         self.assertGreaterEqual(min(seeds), run_step.LHE_SEED_BASE)
         self.assertLessEqual(
             max(seeds) + run_step.LHE_SEED_STRIDE - 1, run_step.LHE_SEED_MAX
         )
-
-    def test_every_shipped_era_has_a_seed_block(self):
-        eras = {era for _, _, era, *_ in self.jobs}
-        self.assertLessEqual(eras, set(run_step.LHE_SEED_ERAS))
+        self.assertLess(
+            run_step.LHE_SEED_MAX + MADGRAPH_MADSPIN_OFFSET, MADGRAPH_RANMAR_MAX
+        )
 
 
 class TestLheSeedLayout(unittest.TestCase):
     def test_refuses_what_it_cannot_place(self):
-        with self.assertRaisesRegex(ValueError, "no LHE seed block"):
-            run_step.lhe_seed("Run3_2099", 0, 1)
-        with self.assertRaisesRegex(ValueError, "variant"):
-            run_step.lhe_seed("Run3_2022", run_step.LHE_SEED_VARIANTS, 1)
-        with self.assertRaisesRegex(ValueError, "variant"):
-            run_step.lhe_seed("Run3_2022", -1, 1)
-        with self.assertRaisesRegex(ValueError, "job index"):
-            run_step.lhe_seed("Run3_2022", 0, 0)
-        with self.assertRaisesRegex(ValueError, "job index"):
-            run_step.lhe_seed("Run3_2022", 0, run_step.LHE_SEED_MAX_JOBS + 1)
+        for bad_era in ("", None, 2022):
+            with self.assertRaisesRegex(ValueError, "era"):
+                run_step.lhe_seed(bad_era, "ds", {}, 1)
+        for bad_ds in ("", None, 123):
+            with self.assertRaisesRegex(ValueError, "dataset"):
+                run_step.lhe_seed("Run3_2022", bad_ds, {}, 1)
+        for bad_job in (0, -1, True, run_step.LHE_SEED_SLOTS + 1):
+            with self.assertRaisesRegex(ValueError, "job index"):
+                run_step.lhe_seed("Run3_2022", "ds", {}, bad_job)
+        with self.assertRaises(ValueError):
+            run_step.lhe_seed("Run3_2022", "ds", {"kl": float("nan")}, 1)
 
-    def test_the_last_block_fits_under_the_generator_limit(self):
-        last = run_step.lhe_seed(
-            run_step.LHE_SEED_ERAS[-1],
-            run_step.LHE_SEED_VARIANTS - 1,
-            run_step.LHE_SEED_MAX_JOBS,
+    def test_any_era_and_multi_parameter_grids_work(self):
+        # Run 2 and future eras work with no era registry, and never move Run 3 seeds
+        eras = ("Run2_2016", "Run2_2017", "Run2_2018", "Run3_2022", "Run4_2030")
+        era_seeds = {run_step.lhe_seed(e, "HH", {"kl": 1.0}, 1) for e in eras}
+        self.assertEqual(len(era_seeds), len(eras))
+
+        # multi-parameter EFT grids (e.g. non-resonant HH) separate cleanly
+        eft_points = [
+            {"kl": 1.0, "kt": 1.0, "c2": 0.0, "cg": 0.0, "c2g": 0.0},
+            {"kl": 2.45, "kt": 1.0, "c2": 0.0, "cg": 0.0, "c2g": 0.0},
+            {"kl": 1.0, "kt": 1.0, "c2": 1.0, "cg": 0.0, "c2g": 0.0},
+            {"kl": 1.0, "kt": 1.0, "c2": 0.0, "cg": 0.5, "c2g": -0.25},
+        ]
+        eft_seeds = {
+            run_step.lhe_seed("Run3_2023", "GluGlutoHHto2B2Tau", p, 1)
+            for p in eft_points
+        }
+        self.assertEqual(len(eft_seeds), len(eft_points))
+
+        # dict key order does not matter (including nested dicts)
+        self.assertEqual(
+            run_step.lhe_seed("Run3_2023", "ds", {"a": 1, "b": {"x": 2, "y": 3}}, 1),
+            run_step.lhe_seed("Run3_2023", "ds", {"b": {"y": 3, "x": 2}, "a": 1}, 1),
         )
-        self.assertLessEqual(last + run_step.LHE_SEED_STRIDE - 1, run_step.LHE_SEED_MAX)
+        # None and {} match, and job-splitting keys are ignored
+        self.assertEqual(
+            run_step.lhe_seed("Run3_2023", "ds", None, 1),
+            run_step.lhe_seed("Run3_2023", "ds", {}, 1),
+        )
+        self.assertEqual(
+            run_step.lhe_seed("Run3_2023", "ds", {"mass": 800}, 1),
+            run_step.lhe_seed(
+                "Run3_2023",
+                "ds",
+                {"mass": 800, "events_total": 100000, "events_per_job": 1000},
+                1,
+            ),
+        )
+        # string params work and JSON framing avoids delimiter ambiguity
+        self.assertNotEqual(
+            run_step.lhe_seed("a_b", "c", "p", 1),
+            run_step.lhe_seed("a", "b_c", "p", 1),
+        )
+
+    def test_consecutive_jobs_step_by_stride_and_wrap_safely(self):
+        n_slots = run_step.lhe_seed_slots()
+        with mock.patch.object(
+            run_step, "lhe_seed_start_slot", return_value=n_slots - 1
+        ):
+            last_slot_seed = run_step.lhe_seed("Run3_2022", "ds", {}, 1)
+            wrapped_seed = run_step.lhe_seed("Run3_2022", "ds", {}, 2)
+        self.assertLessEqual(
+            last_slot_seed + run_step.LHE_SEED_STRIDE - 1, run_step.LHE_SEED_MAX
+        )
+        self.assertEqual(wrapped_seed, run_step.LHE_SEED_BASE)
+
+    def test_validate_lhe_seeds_catches_overflow_and_overlaps(self):
+        # shrink the ring to 100 slots so boundary and wrap-around cases are fast and exact
+        small_max = run_step.LHE_SEED_BASE + 100 * run_step.LHE_SEED_STRIDE - 1
+        with mock.patch.object(run_step, "LHE_SEED_MAX", small_max):
+            self.assertEqual(run_step.lhe_seed_slots(), 100)
+            # single interval exceeds the slot budget
+            with self.assertRaisesRegex(ValueError, "exceeds the maximum 100"):
+                run_step.validate_lhe_seeds([("gp", "Run3_2022", "A", {}, 101)])
+            # combined jobs on one gridpack exceed the slot budget
+            with self.assertRaisesRegex(ValueError, "exceeds the maximum 100"):
+                run_step.validate_lhe_seeds(
+                    [
+                        ("gp", "Run3_2022", "A", {}, 60),
+                        ("gp", "Run3_2023", "A", {}, 41),
+                    ]
+                )
+            # overlapping intervals on one gridpack (normal and wrap-around)
+            starts = {"A": 10, "B": 15, "C": 95, "D": 2, "E": 20}
+            with mock.patch.object(
+                run_step,
+                "lhe_seed_start_slot",
+                side_effect=lambda era, ds, params=None: starts[ds],
+            ):
+                with self.assertRaisesRegex(ValueError, "collision"):
+                    run_step.validate_lhe_seeds(
+                        [
+                            ("gp", "Run3_2022", "A", {}, 10),  # [10, 20)
+                            ("gp", "Run3_2023", "B", {}, 5),  # [15, 20)
+                        ]
+                    )
+                with self.assertRaisesRegex(ValueError, "collision"):
+                    run_step.validate_lhe_seeds(
+                        [
+                            ("gp", "Run3_2022", "C", {}, 10),  # [95, 100) + [0, 5)
+                            ("gp", "Run3_2023", "D", {}, 5),  # [2, 7)
+                        ]
+                    )
+                # exact adjacency is allowed
+                run_step.validate_lhe_seeds(
+                    [
+                        ("gp", "Run3_2022", "A", {}, 10),  # [10, 20)
+                        ("gp", "Run3_2023", "E", {}, 10),  # [20, 30)
+                    ]
+                )
+                # identical slots on distinct gridpacks are independent and allowed
+                run_step.validate_lhe_seeds(
+                    [
+                        ("gp1", "Run3_2022", "A", {}, 10),
+                        ("gp2", "Run3_2022", "A", {}, 10),
+                    ]
+                )
 
     def test_the_layout_is_pinned(self):
         """Produced samples depend on these values: a change re-seeds the remaining jobs."""
-        self.assertEqual(run_step.lhe_seed("Run3_2022", 0, 1), 9_000_000)
-        self.assertEqual(run_step.lhe_seed("Run3_2022", 0, 2), 9_000_008)
-        self.assertEqual(run_step.lhe_seed("Run3_2022", 1, 1), 9_800_000)
-        self.assertEqual(run_step.lhe_seed("Run3_2022EE", 0, 1), 21_800_000)
+        self.assertEqual(run_step.LHE_SEED_BASE, 9_000_000)
+        self.assertEqual(run_step.LHE_SEED_MAX, 900_000_000)
+        self.assertEqual(run_step.LHE_SEED_STRIDE, 16)
+        self.assertEqual(run_step.LHE_SEED_SLOTS, 55_687_500)
+        params = {"mass": 800, "spin": 0, "final_state": "2B2L2Nu"}
         self.assertEqual(
-            run_step.LHE_SEED_ERAS[:5],
-            ("Run3_2022", "Run3_2022EE", "Run3_2023", "Run3_2023BPix", "Run3_2024"),
+            run_step.lhe_seed(
+                "Run3_2022", "GluGlutoRadiontoHHto2B2Vto2B2L2Nu_M-800", params, 1
+            ),
+            546_269_312,
+        )
+        self.assertEqual(
+            run_step.lhe_seed(
+                "Run3_2022", "GluGlutoRadiontoHHto2B2Vto2B2L2Nu_M-800", params, 2
+            ),
+            546_269_328,
+        )
+        self.assertEqual(
+            run_step.lhe_seed(
+                "Run3_2023", "GluGlutoRadiontoHHto2B2Vto2B2L2Nu_M-800", params, 1
+            ),
+            406_584_816,
+        )
+        self.assertEqual(
+            run_step.lhe_seed(
+                "Run2_2018",
+                "GluGlutoHHto2B2Tau_EFT_BM1",
+                {"kl": 1.0, "kt": 1.0, "c2": 0.5, "cg": 0.0, "c2g": -0.25},
+                1,
+            ),
+            396_707_200,
         )
 
 
@@ -297,12 +475,47 @@ def fake_cmssw():
 class TestSeedsCheckedAtSubmission(unittest.TestCase):
     """A seed that cannot be placed fails the branch map, not every job on the grid."""
 
-    def runprod(self, n_cpus=4, eras=("Run3_2022",), variant=0, n_jobs=3):
-        point = mock.Mock()
-        point.n_jobs.return_value = n_jobs
-        fake = mock.Mock(n_cpus=n_cpus, prod_eras=list(eras), prod_points=[point])
-        fake.process.seed_variant.return_value = variant
-        return fake
+    def runprod(
+        self,
+        n_cpus=4,
+        eras=("Run3_2022",),
+        selected_eras=None,
+        points=None,
+        n_jobs=3,
+        lhegs_threads=None,
+    ):
+        if points is None:
+            points = [
+                Point(
+                    process="X_HH",
+                    name="GluGlutoRadiontoHHto2B2Vto2B2L2Nu_M-800",
+                    params={"mass": 800, "spin": 0, "final_state": "2B2L2Nu"},
+                    events_total={e: n_jobs * 1000 for e in eras},
+                    events_per_job=1000,
+                )
+            ]
+        prod_eras = list(eras if selected_eras is None else selected_eras)
+        conditions = {
+            e: {
+                "prod_steps": ["LHEGS"],
+                "LHEGS": (
+                    {"nThreads": lhegs_threads} if lhegs_threads is not None else {}
+                ),
+            }
+            for e in eras
+        }
+        process = mock.Mock()
+        process.point_name.side_effect = lambda p: p.name
+        process.gridpack_rel_path.side_effect = lambda p, e=None: "shared/gp.tar.xz"
+        return mock.Mock(
+            n_cpus=n_cpus,
+            prod_setup={"eras": list(eras)},
+            conditions=conditions,
+            all_points=list(points),
+            prod_eras=prod_eras,
+            prod_points=list(points),
+            process=process,
+        )
 
     def test_a_placeable_production_passes(self):
         from dsprod.tasks import RunProd
@@ -315,16 +528,162 @@ class TestSeedsCheckedAtSubmission(unittest.TestCase):
     def test_what_is_refused(self):
         from dsprod.tasks import RunProd
 
+        half_plus_one = run_step.LHE_SEED_SLOTS // 2 + 1
         cases = {
             "threads": self.runprod(n_cpus=run_step.LHE_SEED_STRIDE + 1),
-            "seed block": self.runprod(eras=("Run3_2099",)),
-            "variant": self.runprod(variant=run_step.LHE_SEED_VARIANTS),
-            "job index": self.runprod(n_jobs=run_step.LHE_SEED_MAX_JOBS + 1),
+            "nThreads": self.runprod(lhegs_threads=run_step.LHE_SEED_STRIDE + 1),
+            "exceeds the maximum": self.runprod(n_jobs=run_step.LHE_SEED_SLOTS + 1),
+            # total jobs across eras on a shared gridpack exceeds the budget even when only one
+            # era is selected with --eras
+            "total jobs exceeds": self.runprod(
+                eras=("Run3_2022", "Run3_2023"),
+                selected_eras=("Run3_2022",),
+                n_jobs=half_plus_one,
+            ),
         }
         for why, fake in cases.items():
             with self.subTest(case=why):
                 with self.assertRaisesRegex(ValueError, why):
                     RunProd.create_branch_map(fake)
+
+        # colliding intervals across eras are caught even when submitting one era alone
+        fake = self.runprod(
+            eras=("Run3_2022", "Run3_2023"),
+            selected_eras=("Run3_2022",),
+            n_jobs=10,
+        )
+        with mock.patch.object(
+            run_step,
+            "lhe_seed_start_slot",
+            side_effect=lambda era, *_: 100 if era == "Run3_2022" else 105,
+        ):
+            with self.assertRaisesRegex(ValueError, "collision"):
+                RunProd.create_branch_map(fake)
+
+    def test_any_task_refuses_an_overflowing_setup_on_load(self):
+        """Even non-RunProd tasks (e.g. CollectGridpacks / MakeGridpack) refuse a setup whose
+        job counts exceed the LHE seed budget before submitting a single job."""
+        before = snapshot_resources()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                events_per_job = 1000
+                half_plus_one = (run_step.LHE_SEED_SLOTS // 2 + 1) * events_per_job
+                cfg = {
+                    "process": "X_HH",
+                    "conditions": os.path.join(
+                        dsprod_repo, "config", "conditions_Run3.yaml"
+                    ),
+                    "output": "seed_budget_test",
+                    "eras": ["Run3_2023", "Run3_2023BPix"],
+                    "nano_versions": {"default": ["v12"]},
+                    "first_step": "LHEGS",
+                    "last_step": "NANO",
+                    "events_per_job": events_per_job,
+                    "files_per_merge": 1,
+                    "production_mode": "GluGlutoRadion",
+                    "points": [
+                        {
+                            "name": "GluGlutoRadiontoHHto2B2Vto2B2JLNu_M-800",
+                            "mass": 800,
+                            "spin": 0,
+                            "final_state": "2B2JLNu",
+                            "events_total": {
+                                "Run3_2023": half_plus_one,
+                                "Run3_2023BPix": half_plus_one,
+                            },
+                        }
+                    ],
+                }
+                path = os.path.join(tmp, "overflow.yaml")
+                with open(path, "w") as f:
+                    yaml.safe_dump(cfg, f)
+                clear_setup_cache()
+                luigi.task_register.Register.clear_instance_cache()
+                with self.assertRaisesRegex(ValueError, "total jobs exceeds"):
+                    CollectGridpacks(setup=path)
+                # a failed load must leave the cache clean so a second instantiation is still refused
+                with self.assertRaisesRegex(ValueError, "total jobs exceeds"):
+                    CollectGridpacks(setup=path)
+        finally:
+            clear_setup_cache()
+            luigi.task_register.Register.clear_instance_cache()
+            restore_resources(before)
+
+    def test_real_runprod_refuses_excess_threads_and_test_mode_collisions(self):
+        """A real `RunProd` constructed through `Task.__init__` refuses excess `--n-cpus`,
+        per-era `LHEGS` `nThreads`, and `--test` collisions where `selected_jobs` exceeds `all_points`.
+        """
+        from dsprod.tasks import RunProd
+
+        before = snapshot_resources()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = {
+                    "process": "X_HH",
+                    "conditions": os.path.join(
+                        dsprod_repo, "config", "conditions_Run3.yaml"
+                    ),
+                    "output": "seed_runprod_test",
+                    "eras": ["Run3_2023", "Run3_2023BPix"],
+                    "nano_versions": {"default": ["v12"]},
+                    "first_step": "LHEGS",
+                    "last_step": "NANO",
+                    "events_per_job": 1000,
+                    "files_per_merge": 1,
+                    "production_mode": "GluGlutoRadion",
+                    "points": [
+                        {
+                            "name": "GluGlutoRadiontoHHto2B2Vto2B2JLNu_M-800",
+                            "mass": 800,
+                            "spin": 0,
+                            "final_state": "2B2JLNu",
+                            "events_total": {
+                                "Run3_2023": 1000,
+                                "Run3_2023BPix": 1000,
+                            },
+                        }
+                    ],
+                }
+                path = os.path.join(tmp, "valid.yaml")
+                with open(path, "w") as f:
+                    yaml.safe_dump(cfg, f)
+                clear_setup_cache()
+                luigi.task_register.Register.clear_instance_cache()
+                too_many_cpus = RunProd(
+                    setup=path,
+                    n_cpus=run_step.LHE_SEED_STRIDE + 1,
+                    workflow="local",
+                )
+                with self.assertRaisesRegex(ValueError, "threads"):
+                    too_many_cpus.create_branch_map()
+
+                ok_task = RunProd(setup=path, n_cpus=4, workflow="local")
+                with mock.patch.dict(
+                    ok_task.conditions["Run3_2023"]["LHEGS"],
+                    {"nThreads": run_step.LHE_SEED_STRIDE + 1},
+                ):
+                    with self.assertRaisesRegex(ValueError, "nThreads"):
+                        ok_task.create_branch_map()
+
+                # --test on a setup whose raw events_per_job is 0 makes selected_jobs > all_points
+                cfg_zero = dict(cfg, events_per_job=0)
+                path_zero = os.path.join(tmp, "zero_epj.yaml")
+                with open(path_zero, "w") as f:
+                    yaml.safe_dump(cfg_zero, f)
+                clear_setup_cache()
+                luigi.task_register.Register.clear_instance_cache()
+                test_task = RunProd(
+                    setup=path_zero, test=10, n_cpus=4, workflow="local"
+                )
+                with mock.patch.object(
+                    run_step, "lhe_seed_start_slot", return_value=42
+                ):
+                    with self.assertRaisesRegex(ValueError, "collision"):
+                        test_task.create_branch_map()
+        finally:
+            clear_setup_cache()
+            luigi.task_register.Register.clear_instance_cache()
+            restore_resources(before)
 
 
 STEP_PARAMS = {
@@ -347,14 +706,14 @@ class TestCmsDriverSeeding(unittest.TestCase):
             gridpack="/gp.tar.xz",
             fragment_rel="Configuration/GenProduction/python/f.py",
             n_threads=4,
-            lhe_seed=1_000_048,
+            lhe_seed=9_000_048,
         )
         args.update(kwargs)
         return run_step.build_cmsdriver(step, dict(STEP_PARAMS), **args)
 
     def test_lhe_seed_and_run_number(self):
         cmd = self.build()
-        self.assertIn("externalLHEProducer.initialSeed=int(1000048)", cmd)
+        self.assertIn("externalLHEProducer.initialSeed=int(9000048)", cmd)
         # the run number stays the job index, which names the produced files and records
         self.assertIn("process.source.firstRun = cms.untracked.uint32(7)", cmd)
         self.assertNotIn("initialSeed=int(7)", cmd)
@@ -426,7 +785,7 @@ class TestCmsDriverSeeding(unittest.TestCase):
                 gridpack="/g",
                 fragment_rel="f.py",
                 n_threads=1,
-                lhe_seed=1_000_000,
+                lhe_seed=9_000_000,
             )
 
 
