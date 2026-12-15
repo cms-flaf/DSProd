@@ -11,6 +11,7 @@ and gridpacks and differ in the gen fragment their points name and in the direct
 ```
 models/X_HH/setups/Run3_XHHbbWW.yaml        # X -> HH -> bbWW,     output: XHHbbWW
 models/X_HH/setups/Run3_XHHbbtautau.yaml    # X -> HH -> bbtautau, output: XHHbbtautau
+models/H/setups/Run3_Hto2Mu.yaml            # H -> mumu, ggF + VBF, POWHEG, output: Hto2Mu
 ```
 
 **One setup covers every era, and the whole point list.** Producing part of it, or producing a few
@@ -205,7 +206,11 @@ production — and one worth writing down next to the number, since nothing else
 
 The `points` list is interpreted by the process's `enumerate_points`, so the recognised keys are
 process-specific. For `X_HH` each point has a `name`, `mass`, `spin`, `final_state`,
-`events_total`, and optionally `production_mode`.
+`events_total`, and optionally `production_mode`. For `H` each point has a `name`,
+`production_mode` (`GluGluH` or `VBFH`), `final_state` (`2Mu`), `mass` and `events_total`; its
+fragment is `<comEnergy>/fragments/<production_mode>_<final_state>_M-<mass>.py`, since the central
+fragments set the Higgs mass, and its name is the central M-125 dataset name at its mass
+(`GluGluHto2Mu_M-115_TuneCP5_13p6TeV_powheg-pythia8`).
 
 **Names follow DAS.** A point is named after the central dataset it reproduces, and the two tokens
 it sets are taken from that same name:

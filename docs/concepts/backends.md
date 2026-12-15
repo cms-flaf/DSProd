@@ -203,7 +203,10 @@ Restricting is worth it in two situations:
   the job writes its product over the WAN to `fs_default` (e.g. CERNBox via `davs://`) instead of to
   local site storage. A worker without outbound access to that endpoint will run the full payload
   and only then fail on the copy. Gridpack *generation* likewise needs outbound network to fetch
-  generator tarballs. Put such sites in `blacklist` as you find them.
+  generator tarballs — a POWHEG build downloads the POWHEG-BOX source (~330 MB) from the
+  cms-project-generators web area and runs in the `cmssw-el7` container, neither of which has been
+  tried on CRAB workers: build POWHEG gridpacks with `--workflow htcondor` (or `local`), where both
+  have been. Put such sites in `blacklist` as you find them.
 - **Keeping jobs near the storage**, e.g. `whitelist: [ T2_CH_CERN ]` for short tests against
   CERNBox — convenient for debugging, but it throttles throughput, so avoid it for real production.
 

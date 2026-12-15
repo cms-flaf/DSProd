@@ -152,16 +152,17 @@ class TestShippedSetups(unittest.TestCase):
                         f"{rel}: point {point.name} asks for the gen fragment {fragment}, "
                         "which does not exist",
                     )
-                    cards = task.process.gridpack(point).cards_template
-                    for card in (
-                        "proc_card",
-                        "run_card",
-                        "customizecards",
-                        "extramodels",
-                    ):
+                    # the cards its generator reads (GridpackSpec.card_files): the four
+                    # MadGraph cards, or POWHEG's input card
+                    spec = task.process.gridpack(point)
+                    self.assertTrue(
+                        spec.card_files, f"{rel}: {point.name} names no card"
+                    )
+                    for card in spec.card_files:
                         self.assertTrue(
-                            os.path.isfile(os.path.join(cards, f"{card}.dat")),
-                            f"{rel}: point {point.name} has no {card}.dat under {cards}",
+                            os.path.isfile(os.path.join(spec.cards_template, card)),
+                            f"{rel}: point {point.name} has no {card} under "
+                            f"{spec.cards_template}",
                         )
 
                     if have_store:

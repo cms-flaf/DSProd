@@ -2,8 +2,8 @@
 
 Law-based custom MC production for the FLAF ecosystem: **gridpack → NanoAOD** for Run3
 eras (2022–2024), generic over process type. Each physics process ships a customization
-module; gridpacks can be supplied (existing) or generated. Output NanoAOD feeds FLAF
-directly via the private-nano (HLepRare) convention.
+module; gridpacks can be supplied (existing) or generated, with MadGraph5_aMCatNLO or POWHEG.
+Output NanoAOD feeds FLAF directly via the private-nano (HLepRare) convention.
 
 📖 **Documentation: <https://cms-flaf.github.io/DSProd/>** — published from `docs/` on every push
 to `main` by the **Deploy documentation** workflow. Preview locally with a throwaway venv:

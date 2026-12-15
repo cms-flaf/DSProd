@@ -50,19 +50,46 @@ job would regenerate a gridpack the repository already holds. Under the sparse c
 tarball is not even in the working tree, so `ImportGridpack` streams the object from the LFS
 server straight to `fs_default` and verifies it against the pointer's size and sha256.
 
-`MakeGridpack` renders the point's cards and runs
-`genproductions_scripts/bin/<generator>/gridpack_generation.sh`. It is the only one of the two
-that is worth a batch backend (`--workflow htcondor|crab`).
+`MakeGridpack` renders the point's cards and builds the gridpack with
+`genproductions_scripts/bin/<generator>`, the generator the process's `GridpackSpec` names. It is
+the only one of the two that is worth a batch backend (`--workflow htcondor|crab`).
+
+- **`MadGraph5_aMCatNLO`** runs `gridpack_generation.sh`, which picks its own release.
+- **`Powheg`** runs `run_pwg_condor.py -p f` — compile, integration grids and tarball in one
+  single-core job — inside a `scram project` of the release the spec names (for `H`:
+  `CMSSW_12_4_11_patch3` / `slc7_amd64_gcc10`, the release the central 13.6 TeV Higgs gridpacks
+  were built in and that their `runcmsgrid.sh` sets up again at LHE time). The build runs in the
+  cvmfs container of that release's OS (`cmssw-el7` for `slc7`) with an empty environment, in a
+  copy of `bin/Powheg` inside the job directory; the POWHEG-BOX source tarball the spec names is
+  set as `POWHEG_SOURCE` in that copy (the script has no option for it) and **downloaded from the
+  cms-project-generators web area**, so the job needs outbound HTTP. The central H builds took
+  1.6–2.5 h.
 
 !!! note "Clean environment for generation"
     `gridpack_generation.sh` sets up its own CMSSW and aborts if one is already active. DSProd
     strips the `CMSSW_*`/`SCRAM`/`PYTHON*` variables from the generation subprocess, so gridpack
     generation works even on a CRAB worker (where `env.sh` sets up a cvmfs CMSSW for LAW itself).
+    The POWHEG build starts from `env -i` inside its container for the same reason: whatever
+    release is active there is the one `runcmsgrid.sh` will set up in every production job.
+
+!!! warning "A POWHEG build is accepted only after its tarball has been opened"
+    `run_pwg_condor.py` exits 0 whatever happened — it ignores the status of the script it
+    writes, which stops on a failed compilation but checks neither the run of `pwhg_main` nor the
+    patches — and a failed build still leaves a tarball. `check_powheg_gridpack` therefore reads the tarball before it is
+    staged: the files a working gridpack holds (`pwhg_main`, the `pwg*grid`/`pwgubound` grids,
+    `pwg-stat.dat` with a total cross section, `pwg-rwl.dat`, `runcmsgrid.sh`, `VERSION`), the
+    POWHEG-BOX version, the process and release baked into `runcmsgrid.sh`, every parameter of the
+    card except those the tarball template rewrites on purpose, the `NEVENTS`/`SEED` placeholders,
+    no `JHUGen.input` (an extra decay), and no failed patch in the build log. The gridpack is
+    staged as the gzip tarball it is, under the store's fixed name `gridpack.tar.xz`;
+    `run_generic_tarball_cvmfs.sh` unpacks it with `tar -xaf`, which takes the format from the
+    content.
 
 !!! warning "Never generated *inside* a production job"
     `RunProd` requires `MakeGridpack`, so a worker that finds the gridpack missing — often only
     because it cannot reach `fs_default` — would schedule it and spend the production slot on
-    MadGraph, about 1.5 h, before failing to upload the result from that same worker.
+    the generator, about 1.5 h of MadGraph or 2 h of POWHEG, before failing to upload the result
+    from that same worker.
 
     A `MakeGridpack` branch running on a batch node therefore checks *what was submitted*: if this
     job was launched for `MakeGridpack` itself, it generates normally — producing gridpacks on the
