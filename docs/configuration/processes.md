@@ -48,10 +48,15 @@ A point never names its gridpack. Its canonical location in the
 the store has it, and `MakeGridpack` generates it otherwise. So the plugin provides two things:
 
 - **where the gridpack lives** — override `gridpack_rel_path(point, era)` to return the path
-  (relative to the `gridpacks` store) mirroring the model's own directory convention. Its first
-  level names the **hard process the gridpack contains** — which is what the model is named after
-  too: if the decays are applied by the gen fragment, one gridpack serves every final state, so
-  `X_HH` stores under `X_HH/` and shares the tarball across all of them;
+  (relative to the `gridpacks` store) following
+  `<process>/<generator>/<comEnergy>/<pdf>/<production_mode>/<gridpack-name>/gridpack.tar.xz`
+  (mirroring the model layout with the LHAPDF set name after `<comEnergy>`). Plugins resolve the
+  `<pdf>` level through a `pdf(point, era=None)` method (checked in `validate(point)` and used by
+  `gridpack_rel_path(point, era)`), while cards remain under `<comEnergy>/cards/<production_mode>/`
+  because the PDF set is a card parameter. The first path level names the **hard process the
+  gridpack contains** — which is what the model is named after too: if the decays are applied by
+  the gen fragment, one gridpack serves every final state, so `X_HH` stores under `X_HH/` and
+  shares the tarball across all of them;
 - **how to generate it** — `gridpack()` returns a `GridpackSpec` naming the generator,
   `cards_template` (where the cards live) and `card_files` (which files must be there), and
   `render_gridpack_cards(point, out_dir)` writes the point's cards into `out_dir` and returns
@@ -101,7 +106,8 @@ final state `2B2JLNu`), so a setup point reads like the dataset it produces.
 
 Only `plugin.py`, `cards/`, a gen fragment, and the READMEs are required; `filters/`, `scripts/`,
 and `models/` appear only when a model needs them. The plugin resolves its energy-specific inputs
-via `com_energy(era)` and fills in the per-point values (mass, …) when it renders the cards.
+via `com_energy(era)`, its gridpack store PDF level via `pdf(point, era)`, and fills in the
+per-point values (mass, …) when it renders the cards.
 
 DSProd links a fragment into the CMSSW release **by its file name** (`run_step._link_fragment`),
 reusing an existing link of that name without a word, and the releases are shared by every model,
