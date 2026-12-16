@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
 # Set up the DSProdGridpacks store (the `gridpacks/` submodule) for everyday use:
-# a sparse checkout that holds only the per-gridpack README.md provenance files, with every
-# Git-LFS download disabled. The store then costs well under a megabyte instead of the whole
+# a sparse checkout that holds only the per-gridpack README.md provenance files and small
+# gridpack.yaml layer manifests, with every Git-LFS download disabled. The store then costs well
 # gridpack collection, and DSProd materializes a single gridpack on demand when a production
 # actually needs it (dsprod/gridpack_store.py).
 #
@@ -33,10 +33,10 @@ fi
 
 # never fetch an LFS object implicitly; gridpack_store.fetch() asks for the one it needs
 git -C "$store" config lfs.fetchexclude '*'
-# keep the tarballs out of the working tree, so only the README.md files are checked out
+# keep the tarballs out of the working tree, so only README.md and gridpack.yaml are checked out
 git -C "$store" sparse-checkout set --no-cone '/*' '!*.tar.xz'
 
 echo
 echo "Gridpack store ready: $store"
-echo "  checked out: README.md provenance files only ($(du -sh "$store" | cut -f1) incl. git metadata)"
+echo "  checked out: README.md and gridpack.yaml files only ($(du -sh "$store" | cut -f1) incl. git metadata)"
 echo "  gridpacks:   fetched on demand by the production tasks; committed with CollectGridpacks"

@@ -53,10 +53,13 @@ the store has it, and `MakeGridpack` generates it otherwise. So the plugin provi
   (mirroring the model layout with the LHAPDF set name after `<comEnergy>`). Plugins resolve the
   `<pdf>` level through a `pdf(point, era=None)` method (checked in `validate(point)` and used by
   `gridpack_rel_path(point, era)`), while cards remain under `<comEnergy>/cards/<production_mode>/`
-  because the PDF set is a card parameter. The first path level names the **hard process the
-  gridpack contains** — which is what the model is named after too: if the decays are applied by
-  the gen fragment, one gridpack serves every final state, so `X_HH` stores under `X_HH/` and
-  shares the tarball across all of them;
+  because the PDF set is a card parameter. A store directory may hold either a monolithic
+  `gridpack.tar.xz` or a split `gridpack.yaml` manifest referencing shared `_shared/` base layers
+  plus a per-point `overlay.tar.xz` — `dsprod.gridpack_store` resolves both transparently from the
+  same `gridpack_rel_path`, so plugins stay independent of whether a gridpack is split. The first
+  path level names the **hard process the gridpack contains** — which is what the model is named
+  after too: if the decays are applied by the gen fragment, one gridpack serves every final state,
+  so `X_HH` stores under `X_HH/` and shares the tarball across all of them;
 - **how to generate it** — `gridpack()` returns a `GridpackSpec` naming the generator,
   `cards_template` (where the cards live) and `card_files` (which files must be there), and
   `render_gridpack_cards(point, out_dir)` writes the point's cards into `out_dir` and returns
