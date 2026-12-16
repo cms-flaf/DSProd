@@ -165,17 +165,96 @@ class TestShippedSetups(unittest.TestCase):
                             f"{spec.cards_template}",
                         )
 
+                    gridpack = task.process.gridpack_rel_path(point)
+                    parts = gridpack.split("/")
+                    self.assertEqual(
+                        len(parts),
+                        7,
+                        f"{rel}: gridpack_rel_path {gridpack!r} must follow "
+                        "<process>/<generator>/<comEnergy>/<pdf>/<production_mode>/"
+                        "<gridpack-name>/gridpack.tar.xz",
+                    )
+                    self.assertEqual(parts[0], task.process.name)
+                    self.assertEqual(parts[1], spec.generator)
+                    self.assertEqual(parts[-1], "gridpack.tar.xz")
+                    self.assertTrue(
+                        hasattr(task.process, "pdf"),
+                        f"{rel}: process plugin {task.process.name!r} must define "
+                        "pdf(point, era=None)",
+                    )
+                    self.assertEqual(parts[3], task.process.pdf(point))
+
                     if have_store:
                         # tracked, not present: the checkout is sparse, so this says the store
                         # knows the gridpack, which is what "nothing here needs MakeGridpack"
                         # rests on
-                        gridpack = task.process.gridpack_rel_path(point)
                         self.assertIn(
                             gridpack,
                             tracked,
                             f"{rel}: point {point.name} would have to generate its gridpack -- "
                             f"the store does not track {gridpack}",
                         )
+
+                default_pdf = task.process.pdf(points[0])
+                for bad_pdf in ("UnknownPDF_000000", None):
+                    bad_point = type(points[0])(
+                        process=points[0].process,
+                        name=points[0].name,
+                        params={**points[0].params, "pdf": bad_pdf},
+                        events_total=points[0].events_total,
+                        events_per_job=points[0].events_per_job,
+                    )
+                    with self.assertRaises(ValueError):
+                        task.process.validate(bad_point)
+                    with self.assertRaises(ValueError):
+                        task.process.gridpack_rel_path(bad_point)
+
+                # Explicit default `pdf:` at setup or point level normalizes out of
+                # `point.params` so LHE seeds stay identical to omitting `pdf:`.
+                setup_default_pdf = task.process.enumerate_points(
+                    {**raw, "pdf": default_pdf, "points": [raw["points"][0]]}
+                )[0]
+                self.assertEqual(setup_default_pdf.params, points[0].params)
+                point_default_pdf = task.process.enumerate_points(
+                    {**raw, "points": [{**raw["points"][0], "pdf": default_pdf}]}
+                )[0]
+                self.assertEqual(point_default_pdf.params, points[0].params)
+
+                for bad_pdf in ("UnknownPDF_000000", None):
+                    setup_bad_pdf = task.process.enumerate_points(
+                        {**raw, "pdf": bad_pdf, "points": [raw["points"][0]]}
+                    )[0]
+                    with self.assertRaises(ValueError):
+                        task.process.validate(setup_bad_pdf)
+                    with self.assertRaises(ValueError):
+                        task.process.gridpack_rel_path(setup_bad_pdf)
+
+    def test_store_gridpacks_follow_pdf_hierarchy(self):
+        """Every gridpack tracked in DSProdGridpacks lives under <comEnergy>/<pdf>/."""
+        store = gridpack_store.store_root(dsprod_repo)
+        if not gridpack_store.is_available(store):
+            return
+        tracked = gridpack_store.tracked_paths(store)
+        tarballs = sorted(p for p in tracked if p.endswith("/gridpack.tar.xz"))
+        self.assertTrue(tarballs, "no gridpack.tar.xz tracked in gridpacks/ store")
+        for rel in tarballs:
+            parts = rel.split("/")
+            self.assertEqual(
+                len(parts),
+                7,
+                f"store path {rel!r} must follow "
+                "<process>/<generator>/<comEnergy>/<pdf>/<production_mode>/"
+                "<gridpack-name>/gridpack.tar.xz",
+            )
+            self.assertRegex(
+                parts[2],
+                r"^\d+(?:p\d+)?TeV$",
+                f"unexpected comEnergy component {parts[2]!r} in {rel!r}",
+            )
+            self.assertTrue(
+                parts[3],
+                f"empty PDF component in {rel!r}",
+            )
 
 
 def tearDownModule():

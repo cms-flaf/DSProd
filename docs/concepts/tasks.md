@@ -37,10 +37,10 @@ comes from — for the 80 gridpacks of the X_HH grid that is 2.3 GB written once
 | nowhere | **`MakeGridpack`** generates it, and stages the result to `fs_default` |
 
 The setup never names a gridpack: its location in the store is derived from the process's
-`gridpack_rel_path`, which mirrors the model's own layout level for level
-(`<process>/<generator>/<comEnergy>/<production_mode>/<gridpack-name>/`), and presence there alone
-decides import vs. generate. The gridpack **name** carries the production mode
-(`GluGlutoRadiontoHH_M-800`), because a production stores its gridpacks flat under
+`gridpack_rel_path`, which mirrors the model's layout with the LHAPDF set name after the
+center-of-mass energy (`<process>/<generator>/<comEnergy>/<pdf>/<production_mode>/<gridpack-name>/`),
+and presence there alone decides import vs. generate. The gridpack **name** carries the production
+mode (`GluGlutoRadiontoHH_M-800`), because a production stores its gridpacks flat under
 `<output>/gridpacks/`.
 
 `ImportGridpack` is **always local**, and `MakeGridpack` requires it, so the import has happened
@@ -463,7 +463,7 @@ the task ends by printing the commands to run:
 ```bash
 law run CollectGridpacks --setup <setup>
 # ... then, as printed:
-git -C gridpacks add --sparse '<process>/<generator>/<comEnergy>/<production-mode>/<gridpack-name>'
+git -C gridpacks add --sparse '<process>/<generator>/<comEnergy>/<pdf>/<production-mode>/<gridpack-name>'
 git -C gridpacks commit -m "add ..."
 git -C gridpacks push
 ```

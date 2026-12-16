@@ -77,7 +77,7 @@ final merged NanoAOD follows the private-nano (HLepRare) convention that FLAF co
 
 `<point>` is the point's `name` — the DAS name of the sample it reproduces — and `<gridpack-name>`
 carries the production mode (`GluGlutoRadiontoHH_M-800`, `VBFH_M-115`), because this level is flat: the
-process/generator/energy/mode directories of the
+process/generator/energy/pdf/mode directories of the
 [gridpack store](https://gitlab.cern.ch/cms-flaf/DSProdGridpacks) are not repeated here.
 
 One file system serves every backend, so `--workflow local`, `htcondor` and `crab` write to

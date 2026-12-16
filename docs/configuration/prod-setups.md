@@ -225,11 +225,14 @@ it sets are taken from that same name:
   final state to a model is adding a fragment;
 - `production_mode` selects the cards `<comEnergy>/cards/<production_mode>/` and, with them, the
   gridpack naming — so a second production mode (VBF, …) is a second cards directory. It defaults
-  to the setup-level `production_mode:`, which is why the points above do not repeat it.
+  to the setup-level `production_mode:`, which is why the points above do not repeat it;
+- `pdf` (optional, setup- or point-level) selects the LHAPDF set level `<pdf>` in the gridpack
+  store. Each model defaults to the PDF set baked into its cards and refuses an unsupported value;
+  writing the default explicitly leaves `point.params` and LHE seeds unchanged.
 
 A point does **not** name its gridpack. Its canonical location in the
 [DSProdGridpacks](https://gitlab.cern.ch/cms-flaf/DSProdGridpacks) store follows from the process,
-generator, energy and gridpack name, and then:
+generator, energy, PDF set, production mode and gridpack name, and then:
 
 - **if the gridpack is present there**, `ImportGridpack` copies it to `fs_default`;
 - **if it is absent**, `MakeGridpack` generates it.
