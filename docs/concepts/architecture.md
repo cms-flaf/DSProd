@@ -50,9 +50,10 @@ DSProdModels; the task graph is untouched.
 
 Gridpacks are kept under version control in a second submodule,
 [DSProdGridpacks](https://gitlab.cern.ch/cms-flaf/DSProdGridpacks) (mounted at `gridpacks/`, on
-CERN GitLab, Git LFS). It is checked out sparsely — only the provenance `README.md` files — and a gridpack is
-fetched from it on demand; `CollectGridpacks` is the way back, copying newly produced gridpacks
-into the checkout for committing. See [Tasks](tasks.md).
+CERN GitLab, Git LFS). It is checked out sparsely — only the provenance `README.md` files and
+small `gridpack.yaml` layer manifests — and gridpack layers are fetched from it on demand;
+`CollectGridpacks` is the way back, copying newly produced gridpacks into the checkout for
+committing. See [Tasks](tasks.md).
 
 ## Per-era conditions
 
@@ -70,7 +71,8 @@ final merged NanoAOD follows the private-nano (HLepRare) convention that FLAF co
 
 ```
 <fs_default>/<output>/
-├── gridpacks/<gridpack-name>/gridpack.tar.xz
+├── gridpacks/_layers/<sha256[:16]>_<name>.tar.xz                        (shared split bases, once per setup)
+├── gridpacks/<gridpack-name>/{gridpack.yaml,overlay.tar.xz}             (split gridpack; or monolithic gridpack.tar.xz)
 ├── staging/nanoAOD_<version>/<era>/<point>/nano_<version>_<seed>.root   (removed after merge)
 └── nanoAOD_<version>/<era>/<point>/nano_<version>_<group>.root          (final, for FLAF)
 ```

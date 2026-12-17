@@ -33,7 +33,7 @@ import luigi.task_register
 import luigi.worker
 import yaml
 
-from . import gridpack_store, registry, run_step
+from . import gridpack_assembly, gridpack_store, registry, run_step
 from .config import get_global
 from .crab import CrabWorkflow
 from .law_wlcg import WLCGFileSystem, WLCGFileTarget
@@ -698,16 +698,103 @@ class Task(law.Task):
         return self.remote_target(self.prod_storage_name(), "premix", f"{era}.txt")
 
     def gridpack_target(self, gridpack_name):
-        """Where a gridpack lives on `fs_default`.
+        """Where a monolithic gridpack tarball lives on `fs_default`.
 
         Always the production area, also under `--test`: a gridpack does not depend on the number
         of events, so a test run reuses the production one instead of regenerating it.
         """
         return self.remote_target(
             os.path.join(
-                self.prod_storage_name(), "gridpacks", gridpack_name, "gridpack.tar.xz"
+                self.prod_storage_name(),
+                "gridpacks",
+                gridpack_name,
+                gridpack_assembly.TARBALL_FILENAME,
             )
         )
+
+    def gridpack_manifest_target(self, gridpack_name):
+        """Where a split gridpack's `gridpack.yaml` manifest lives on `fs_default`."""
+        return self.remote_target(
+            os.path.join(
+                self.prod_storage_name(),
+                "gridpacks",
+                gridpack_name,
+                gridpack_assembly.MANIFEST_FILENAME,
+            )
+        )
+
+    def gridpack_layer_target(self, layer_rel):
+        """Where a staged gridpack layer archive lives under `<output>/gridpacks/` on `fs_default`."""
+        norm = gridpack_assembly.normalize_rel_path(layer_rel, allow_parent=False)
+        if norm is None:
+            raise ValueError(f"invalid staged gridpack layer path: {layer_rel!r}")
+        return self.remote_target(
+            os.path.join(self.prod_storage_name(), "gridpacks", norm)
+        )
+
+    def gridpack_output(self, gridpack_name):
+        """Output collection satisfied by either a staged split manifest or a monolithic tarball.
+
+        `threshold=0.5` on 2 targets evaluates to an absolute threshold of 1, so `exists()` checks
+        `manifest` first and returns True as soon as either target exists (both live in the same
+        remote directory, so checking both costs at most one `gfal-ls` listing).
+        """
+        return law.TargetCollection(
+            {
+                "manifest": self.gridpack_manifest_target(gridpack_name),
+                "tarball": self.gridpack_target(gridpack_name),
+            },
+            threshold=0.5,
+        )
+
+    def localize_gridpack(self, gp_input, work_dir, stack):
+        """Return a local path to a ready-to-unpack gridpack archive for `RunProd`.
+
+        For a split gridpack (`gridpack.yaml` on `fs_default`), downloads and checksum-verifies
+        each layer and assembles an uncompressed `gridpack.tar` on the fly inside `work_dir`
+        (CMSSW's `run_generic_tarball_cvmfs.sh` unpacks with `tar -xaf`). For a monolithic
+        gridpack (`gridpack.tar.xz`), localizes the tarball directly.
+        """
+        if isinstance(gp_input, (law.TargetCollection, dict)):
+            manifest_target = gp_input["manifest"]
+            tarball_target = gp_input["tarball"]
+        else:
+            manifest_target = None
+            tarball_target = gp_input
+
+        if manifest_target is not None and manifest_target.exists():
+            with manifest_target.localize("r") as local_manifest:
+                manifest = gridpack_assembly.load_manifest(local_manifest.abspath)
+            if not manifest.staged:
+                raise ValueError(
+                    f"staged manifest {manifest_target.path} must declare staged layer mappings"
+                )
+            assembled = os.path.join(work_dir, f"gridpack_{os.getpid()}.tar")
+            with contextlib.ExitStack() as layer_stack:
+                local_layers = []
+                for layer in manifest.layers:
+                    if layer.size is None or layer.sha256 is None:
+                        raise ValueError(
+                            f"staged manifest {manifest_target.path}: layer {layer.path!r} "
+                            "must declare both size and sha256"
+                        )
+                    layer_target = self.gridpack_layer_target(layer.path)
+                    local_layer = layer_stack.enter_context(
+                        layer_target.localize("r")
+                    ).abspath
+                    gridpack_assembly.verify_layer(
+                        local_layer,
+                        expected_size=layer.size,
+                        expected_sha256=layer.sha256,
+                    )
+                    local_layers.append(local_layer)
+                gridpack_assembly.assemble_tarballs(
+                    local_layers, assembled, compression="tar"
+                )
+            stack.callback(lambda p=assembled: os.path.exists(p) and os.remove(p))
+            return assembled
+
+        return stack.enter_context(tarball_target.localize("r")).abspath
 
     def storage_target(self, *parts):
         return self.remote_target(self.storage_path(*parts))
@@ -866,14 +953,18 @@ class GridpackTask(Task):
         return self.process.gridpack_rel_path(self.branch_data)
 
     def output(self):
-        return self.gridpack_target(self.process.gridpack_name(self.branch_data))
+        return self.gridpack_output(self.process.gridpack_name(self.branch_data))
 
 
 class ImportGridpack(GridpackTask, law.LocalWorkflow):
-    """Copy a gridpack that the DSProdGridpacks store already has to `fs_default`.
+    """Stage a gridpack that the DSProdGridpacks store already has onto `fs_default`.
 
     Always local: it needs the git checkout and the Git-LFS server, neither of which a grid worker
-    has. It is complete — nothing to do — when the gridpack is already on `fs_default` or when the
+    has. For a split gridpack (`gridpack.yaml`), shared layers are uploaded once under
+    `<output>/gridpacks/_layers/<sha256>_<name>`, point-local overlays go under
+    `<output>/gridpacks/<name>/`, and `gridpack.yaml` is published last so `RunProd` can assemble
+    the final tarball on the fly. For a monolithic gridpack, `gridpack.tar.xz` is copied directly.
+    It is complete — nothing to do — when the gridpack is already on `fs_default` or when the
     store does not have it, in which case `MakeGridpack` generates it instead.
     """
 
@@ -888,12 +979,51 @@ class ImportGridpack(GridpackTask, law.LocalWorkflow):
         )
 
     def run(self):
+        root = self.store_root()
         rel = self.gridpack_rel()
-        with self.output().localize("w") as out_local:
-            if not gridpack_store.fetch(self.store_root(), rel, out_local.abspath):
-                raise RuntimeError(
-                    f"could not materialize {rel} from the gridpack store"
-                )
+        entry = gridpack_store.resolve(root, rel)
+        if entry is None:
+            raise RuntimeError(f"gridpack {rel} is not tracked in the gridpack store")
+        if entry.kind == "monolithic":
+            with self.output()["tarball"].localize("w") as out_local:
+                if not gridpack_store.fetch_raw(
+                    root, entry.layers[0], out_local.abspath
+                ):
+                    raise RuntimeError(
+                        f"could not materialize {rel} from the gridpack store"
+                    )
+            return
+
+        name = self.process.gridpack_name(self.branch_data)
+        shared_set = set(entry.shared_layers)
+        dir_prefix = entry.dir_rel + "/"
+        staged_layers = []
+        for layer_rel in entry.layers:
+            sha, size = gridpack_store.layer_info(root, layer_rel)
+            is_shared = layer_rel in shared_set
+            local_sub = (
+                layer_rel[len(dir_prefix) :]
+                if not is_shared and layer_rel.startswith(dir_prefix)
+                else None
+            )
+            staged_rel = gridpack_assembly.staged_layer_rel(
+                layer_rel, name, sha, is_shared=is_shared, local_subpath=local_sub
+            )
+            layer_target = self.gridpack_layer_target(staged_rel)
+            if not is_shared or not layer_target.exists():
+                with layer_target.localize("w") as out_local:
+                    if not gridpack_store.fetch_raw(root, layer_rel, out_local.abspath):
+                        raise RuntimeError(
+                            f"could not materialize layer {layer_rel} of {rel} "
+                            "from the gridpack store"
+                        )
+            staged_layers.append(
+                gridpack_assembly.LayerSpec(path=staged_rel, sha256=sha, size=size)
+            )
+        manifest_text = gridpack_assembly.dump_staged_manifest(staged_layers)
+        with self.output()["manifest"].localize("w") as out_local:
+            with open(out_local.abspath, "w", encoding="utf-8") as f:
+                f.write(manifest_text)
 
 
 class MakeGridpack(GridpackTask, HTCondorWorkflow, CrabWorkflow, law.LocalWorkflow):
@@ -984,7 +1114,7 @@ class MakeGridpack(GridpackTask, HTCondorWorkflow, CrabWorkflow, law.LocalWorkfl
             tarballs = glob.glob(os.path.join(work_dir, f"{name}_*_tarball.tar.xz"))
             if not tarballs:
                 raise RuntimeError(f"gridpack tarball not produced for {name}")
-            with self.output().localize("w") as out_local:
+            with self.output()["tarball"].localize("w") as out_local:
                 shutil.copy(tarballs[0], out_local.abspath)
         finally:
             if is_tmp:
@@ -1031,7 +1161,7 @@ class MakeGridpack(GridpackTask, HTCondorWorkflow, CrabWorkflow, law.LocalWorkfl
             )
             # stored as is under the store's fixed name: `run_generic_tarball_cvmfs.sh`
             # unpacks with `tar -xaf`, which reads the gzip payload whatever the file is called
-            with self.output().localize("w") as out_local:
+            with self.output()["tarball"].localize("w") as out_local:
                 shutil.copy(tarball, out_local.abspath)
         finally:
             if is_tmp:
@@ -1547,16 +1677,18 @@ class RunProd(Task, HTCondorWorkflow, CrabWorkflow, law.LocalWorkflow):
         point = self.prod_points[pi]
         fragment = self.process.gen_fragment(point, era)
         n_evt = point.events_per_job
-        with contextlib.ExitStack() as stack:
-            gridpack = stack.enter_context(
-                self.input()["gridpack"].localize("r")
-            ).abspath
-            work_dir, is_tmp = self.law_job_home()
-            premix = self.input().get("premix")
-            premix_list = (
-                stack.enter_context(premix.localize("r")).abspath if premix else None
-            )
-            try:
+        work_dir, is_tmp = self.law_job_home()
+        try:
+            with contextlib.ExitStack() as stack:
+                gridpack = self.localize_gridpack(
+                    self.input()["gridpack"], work_dir, stack
+                )
+                premix = self.input().get("premix")
+                premix_list = (
+                    stack.enter_context(premix.localize("r")).abspath
+                    if premix
+                    else None
+                )
                 miniaod = run_step.run_chain(
                     self.conditions,
                     era,
@@ -1591,9 +1723,9 @@ class RunProd(Task, HTCondorWorkflow, CrabWorkflow, law.LocalWorkflow):
                     # only once the nano file is on storage, so a record never outlives a
                     # missing file
                     self._write_produced_record(era, point, version, seed, n_evt)
-            finally:
-                if is_tmp:
-                    shutil.rmtree(work_dir, ignore_errors=True)
+        finally:
+            if is_tmp:
+                shutil.rmtree(work_dir, ignore_errors=True)
 
 
 class NanoMergeTask(Task, HTCondorWorkflow, CrabWorkflow, law.LocalWorkflow):

@@ -29,7 +29,8 @@ dsprod/
   crab.py          CRAB backend (law.contrib.cms.CrabWorkflow); ships code via inputFiles
   run_step.py      cmsDriver step builder (GEN→…→NANO), per-step CMSSW
   registry.py      process registry (imports models to discover plugins)
-  gridpack_store.py  sparse/LFS access to the gridpacks store (on-demand materialization)
+  gridpack_assembly.py  layered gridpack.yaml manifests and streaming tarball assembly
+  gridpack_store.py  sparse/LFS access to the gridpacks store (monolithic and split layers)
   processes/base.py  ProcessCustomization ABC (models themselves live in models)
   tools.py         utilities vendored from FLAF/RunKit (ps_call, voms proxy, kerberos, retries)
   grid_tools.py / law_gfal.py / law_wlcg.py
@@ -75,8 +76,11 @@ law run RunProd --setup models/X_HH/setups/Run3_XHHbbWW.yaml --workflow crab
 Storage area and CRAB site/resource settings are **not** in the setup — they live in
 `config/global.yaml`, overridden per-user in the git-ignored `config/user_custom.yaml`
 (`fs_default`, the `crab:` compute block). Gridpacks are not named either: their location in the
-`gridpacks` (Git LFS) store is derived, `ImportGridpack` copies a stored one to `fs_default`, and
-`MakeGridpack` generates the rest. `CollectGridpacks` copies produced gridpacks back for committing.
+`gridpacks` (Git LFS) store is derived, `ImportGridpack` stages stored gridpacks (deduplicating
+shared layers of split gridpacks under `_layers/` so `RunProd` assembles them on the fly), and
+`MakeGridpack` generates the rest. `CollectGridpacks` copies produced gridpacks back for committing,
+and `run_tools/assemble_gridpack.py` builds a standalone tarball from split layers or the store in
+a terminal.
 
 CRAB notes: DSProd owns all output/log I/O (products go to the storage area via the gfal-CLI
 interface), so CRAB's own stageout/logs are forced off. WLCG workers have no AFS, so the code is

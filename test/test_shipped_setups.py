@@ -186,11 +186,12 @@ class TestShippedSetups(unittest.TestCase):
 
                     if have_store:
                         # tracked, not present: the checkout is sparse, so this says the store
-                        # knows the gridpack, which is what "nothing here needs MakeGridpack"
+                        # knows the gridpack (split manifest or monolithic tarball) and every
+                        # layer it references, which is what "nothing here needs MakeGridpack"
                         # rests on
-                        self.assertIn(
-                            gridpack,
-                            tracked,
+                        entry = gridpack_store.resolve(store, gridpack, tracked=tracked)
+                        self.assertIsNotNone(
+                            entry,
                             f"{rel}: point {point.name} would have to generate its gridpack -- "
                             f"the store does not track {gridpack}",
                         )
@@ -230,31 +231,38 @@ class TestShippedSetups(unittest.TestCase):
                         task.process.gridpack_rel_path(setup_bad_pdf)
 
     def test_store_gridpacks_follow_pdf_hierarchy(self):
-        """Every gridpack tracked in DSProdGridpacks lives under <comEnergy>/<pdf>/."""
+        """Every gridpack tracked in DSProdGridpacks lives under <comEnergy>/<pdf>/ with valid layers."""
         store = gridpack_store.store_root(dsprod_repo)
         if not gridpack_store.is_available(store):
             return
         tracked = gridpack_store.tracked_paths(store)
-        tarballs = sorted(p for p in tracked if p.endswith("/gridpack.tar.xz"))
-        self.assertTrue(tarballs, "no gridpack.tar.xz tracked in gridpacks/ store")
-        for rel in tarballs:
-            parts = rel.split("/")
+        entries = gridpack_store.list_gridpacks(store)
+        self.assertTrue(entries, "no gridpack tracked in gridpacks/ store")
+        referenced = set()
+        for entry in entries:
+            parts = entry.dir_rel.split("/")
             self.assertEqual(
                 len(parts),
-                7,
-                f"store path {rel!r} must follow "
-                "<process>/<generator>/<comEnergy>/<pdf>/<production_mode>/"
-                "<gridpack-name>/gridpack.tar.xz",
+                6,
+                f"store dir {entry.dir_rel!r} must follow "
+                "<process>/<generator>/<comEnergy>/<pdf>/<production_mode>/<gridpack-name>",
             )
             self.assertRegex(
                 parts[2],
                 r"^\d+(?:p\d+)?TeV$",
-                f"unexpected comEnergy component {parts[2]!r} in {rel!r}",
+                f"unexpected comEnergy component {parts[2]!r} in {entry.dir_rel!r}",
             )
             self.assertTrue(
                 parts[3],
-                f"empty PDF component in {rel!r}",
+                f"empty PDF component in {entry.dir_rel!r}",
             )
+            referenced.update(entry.layers)
+        all_tarballs = {p for p in tracked if p.endswith(".tar.xz")}
+        orphans = sorted(all_tarballs - referenced)
+        self.assertFalse(
+            orphans,
+            f"unreferenced .tar.xz archive(s) in DSProdGridpacks: {orphans[:10]}",
+        )
 
 
 def tearDownModule():

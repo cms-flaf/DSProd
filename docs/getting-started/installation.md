@@ -57,8 +57,9 @@ friendly message: the run ends in a `FileNotFoundError` traceback naming the set
 
 `./setup_gridpacks.sh` sets up `gridpacks/` the way it is meant to be used day to day:
 
-- a **sparse checkout** holding only the per-gridpack `README.md` provenance files — a few hundred
-  kilobytes instead of the whole gridpack collection;
+- a **sparse checkout** holding only the per-gridpack `README.md` provenance files and small
+  `gridpack.yaml` layer manifests — a few hundred kilobytes instead of the whole gridpack
+  collection;
 - **every Git-LFS download disabled** (`lfs.fetchexclude=*`), so no tarball is ever fetched by
   accident.
 
